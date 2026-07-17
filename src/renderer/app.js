@@ -6,6 +6,7 @@ const video = document.getElementById('webcam');
 const canvas = document.getElementById('output');
 const cameraSelect = document.getElementById('cameraSelect');
 const faceOnlyToggle = document.getElementById('faceOnlyToggle');
+const showBgToggle = document.getElementById('showBgToggle');
 const gl = canvas.getContext('webgl', { 
     premultipliedAlpha: false,
     antialias: false,
@@ -279,10 +280,16 @@ async function predictWebcam() {
         
         // Check if face-only mode is enabled
         const faceOnlyMode = faceOnlyToggle && faceOnlyToggle.checked;
+        const showBgMode = showBgToggle && showBgToggle.checked;
         
-        // Optional: get person/background mask
+        // Optional: draw the full camera background instead of chroma green
         let drewMasked = false;
-        if (!faceOnlyMode) {
+        if (showBgMode) {
+            gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+            gl.viewport(0, 0, canvas.width, canvas.height);
+            gl.clear(gl.COLOR_BUFFER_BIT);
+            drawFullscreenQuad(programBlit, cameraTexture, canvas.width, canvas.height);
+        } else if (!faceOnlyMode) {
             if (imageSegmenter) {
                 const seg = imageSegmenter.segmentForVideo(video, startTimeMs);
                 if (seg && seg.confidenceMasks && seg.confidenceMasks.length > 0) {
