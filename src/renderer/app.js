@@ -1,6 +1,12 @@
 // Import MediaPipe Tasks Vision (NEW API)
 import vision from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.3";
-const { FaceLandmarker, ImageSegmenter, FilesetResolver } = vision;
+import {
+    createSafetyGate,
+    evaluateBackgroundFrame,
+    validateLandmarkFace,
+} from "./safety.js";
+
+const { FaceLandmarker, FaceDetector, ImageSegmenter, FilesetResolver } = vision;
 
 const video = document.getElementById('webcam');
 const canvas = document.getElementById('output');
@@ -8,13 +14,15 @@ const cameraSelect = document.getElementById('cameraSelect');
 const faceOnlyToggle = document.getElementById('faceOnlyToggle');
 const scrambleToggle = document.getElementById('scrambleToggle');
 const showBgToggle = document.getElementById('showBgToggle');
-const gl = canvas.getContext('webgl', { 
+const safetyStatus = document.getElementById('safetyStatus');
+const gl = canvas.getContext('webgl', {
     premultipliedAlpha: false,
     antialias: false,
     depth: true
 });
 
 if (!gl) {
+    setSafetyStatus('WebGL unavailable', '#ff6b6b');
     alert('WebGL not supported');
     throw new Error('WebGL not supported');
 }
@@ -26,8 +34,15 @@ const CANON_SIZE = 512;      // Canonical UV texture size (stays square)
 const TILES_U = 12;
 const TILES_V = 14;
 
-// Face mesh scale - extend downward to cover chin
-const FACE_SCALE_Y_DOWN = 1.1;  // 10% extension downward for chin coverage
+// Face mesh scale - slight perimeter expansion + chin extension for turn safety
+const FACE_SCALE_X = 1.05;
+const FACE_SCALE_Y_UP = 1.05;
+const FACE_SCALE_Y_DOWN = 1.1;
+
+// Multi-face tracking & fail-closed safety thresholds
+const MAX_FACES = 5;
+const STALE_FRAME_MS = 1500;
+const RECONNECT_DELAY_MS = 1500;
 
 // ---------------------------------------------------------------------------
 // Anti-reconstruction: configuration
@@ -55,23 +70,6 @@ const MASK_MS = 80;
 
 // ---------------------------------------------------------------------------
 // Anti-reconstruction: dual-domain keyed PRNG engine
-//
-// Two fully independent subkeys are maintained:
-//   subKeyGeom  — drives per-vertex geometry displacement (spatial warping)
-//   subKeyColor — drives tile permutation + color remap (pixel-value scramble)
-//
-// Keeping them separate means:
-//   - geometry and color perturbations are statistically independent,
-//     so cross-channel leakage (e.g. inferring color state from geometry
-//     trajectories) is impossible
-//   - each key is fresh random on startup — no zero-entropy initial window
-//   - each key rotates on its own jittered schedule so neither channel has
-//     a fixed cadence that can serve as a synchronisation fingerprint
-//
-// On geometry rotation: old→new displacement field crossfades over
-//   GEOM_HYSTERESIS_MS so head shape morphs smoothly.
-// On color rotation:    face tiles briefly fade to black (MASK_MS) to
-//   destroy frame-boundary correlations; background is untouched.
 // ---------------------------------------------------------------------------
 
 // --- Geometry subkey ---
@@ -86,19 +84,12 @@ let colorKeyTs     = performance.now();
 let nextColorRotMs = SUBKEY_ROTATE_MS + (Math.random() - 0.5) * JITTER_MS;
 
 // --- Boundary mask (color channel) ---
-// Spikes to 1.0 on color rotation, decays to 0 over MASK_MS.
-// Passed to the scramble shader to mix face output toward black.
 let boundaryMaskTs = -MASK_MS; // start fully decayed (no initial flash)
 
-/** Jittered next-interval helper. */
 function nextInterval() {
     return SUBKEY_ROTATE_MS + (Math.random() - 0.5) * JITTER_MS;
 }
 
-/**
- * Rotate geometry key if its interval has elapsed.
- * Returns true if a rotation occurred.
- */
 function rotateGeomKeyIfNeeded(now) {
     if (now - geomKeyTs < nextGeomRotMs) return false;
     subKeyGeomPrev.set(subKeyGeom);
@@ -108,10 +99,6 @@ function rotateGeomKeyIfNeeded(now) {
     return true;
 }
 
-/**
- * Rotate color key if its interval has elapsed.
- * Returns true if a rotation occurred.
- */
 function rotateColorKeyIfNeeded(now) {
     if (now - colorKeyTs < nextColorRotMs) return false;
     crypto.getRandomValues(subKeyColor);
@@ -120,66 +107,50 @@ function rotateColorKeyIfNeeded(now) {
     return true;
 }
 
-/**
- * Blend factor [0..1] for geometry hysteresis crossfade.
- * 0 = just rotated (use subKeyGeomPrev), 1 = settled (use subKeyGeom).
- */
 function getGeomBlend(now) {
     return Math.min((now - geomKeyTs) / GEOM_HYSTERESIS_MS, 1.0);
 }
 
-/**
- * Boundary mask value [0..1] for color-channel black-tile overlay.
- * 1 = just rotated (all black), 0 = fully decayed (normal output).
- */
 function getBoundaryMask(now) {
     return Math.max(0.0, 1.0 - (now - boundaryMaskTs) / MASK_MS);
 }
 
-/**
- * Seeded pseudo-random number in [0, 1) derived from an integer seed and
- * the given key. Uses xorshift32 for speed; cryptographic quality is not
- * needed — we just need temporal decorrelation.
- */
 function seededRand(seed, key) {
     let s = ((seed ^ key[0] ^ (key[1] << 3)) >>> 0) || 1;
     s ^= s << 13; s ^= s >>> 17; s ^= s << 5;
     return (s >>> 0) / 4294967296;
 }
 
-let faceLandmarker;
-let imageSegmenter;
+let faceLandmarker = null;
+let faceDetector = null;
+let imageSegmenter = null;
+let visionModelsReady = false;
 let currentStream = null;
 let webglInitialized = false;
+let webglLost = false;
 let webcamRunning = false;
 let lastVideoTime = -1;
+let lastNewFrameWallMs = 0;
+let lastDetectTimestampMs = 0;
+let cameraSessionId = 0;
+let rafId = null;
+let reconnectTimer = null;
+let preferredDeviceId = null;
+
+const safetyGate = createSafetyGate();
 
 // WebGL resources
 let programPassA, programPassB, programBlit, programMasked, programScramble;
 let fboCanon, texCanon, fboSmall, texSmall, fboScramble, texScramble;
 let cameraTexture, maskTexture;
-// Shared fullscreen quad VBO — allocated once in initWebGL, reused everywhere
 let quadVBO = null;
-let canonicalUVs = null; // Will be loaded from canonical_468_uv.json
-let TRI = null; // Will be loaded from triangulation_468.json
+let canonicalUVs = null;
+let TRI = null;
 
-// ---------------------------------------------------------------------------
 // Anti-reconstruction: per-vertex displacement state
-//
-// Two buffers hold the displacement field for the current and previous subkey
-// windows. Each frame we lerp between them during the hysteresis crossfade
-// so rotations look like smooth morphing instead of hard pops.
-// Layout: [dx0, dy0, dz0, dx1, dy1, dz1, ...] — 3 floats per landmark.
-// ---------------------------------------------------------------------------
-
 let displaceCurr = new Float32Array(468 * 3);
 let displacePrev = new Float32Array(468 * 3);
 
-/**
- * Regenerate the displacement field for a given subkey.
- * Each vertex gets a small random offset seeded by (vertex index + key).
- * Returns a Float32Array(468*3) of [dx, dy, dz] triples.
- */
 function generateDisplacementField(key) {
     const field = new Float32Array(468 * 3);
     for (let i = 0; i < 468; i++) {
@@ -191,49 +162,150 @@ function generateDisplacementField(key) {
     return field;
 }
 
-/** Refresh displacement buffers after a geometry-key rotation. */
 function refreshDisplacements() {
     displacePrev.set(displaceCurr);
     displaceCurr = generateDisplacementField(subKeyGeom);
 }
 
-// Initialize FaceLandmarker
-async function createFaceLandmarker() {
-    
+function setSafetyStatus(text, color = '#f5c542') {
+    if (!safetyStatus) return;
+    safetyStatus.textContent = text;
+    safetyStatus.style.color = color;
+}
+
+function isShowBgMode() {
+    return !!(showBgToggle && showBgToggle.checked);
+}
+
+function isFaceOnlyMode() {
+    return !!(faceOnlyToggle && faceOnlyToggle.checked);
+}
+
+function clearOpaqueBlack() {
+    if (webglLost) return;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(0, 0, canvas.width, canvas.height);
+    gl.clearColor(0.0, 0.0, 0.0, 1.0);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+}
+
+function clearChromaGreen() {
+    if (webglLost) return;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(0, 0, canvas.width, canvas.height);
+    gl.clearColor(0.0, 1.0, 0.0, 1.0);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+}
+
+function clearSafeBlank(showBgMode) {
+    if (showBgMode) {
+        clearOpaqueBlack();
+    } else {
+        clearChromaGreen();
+    }
+}
+
+function formatBlockReason(reason) {
+    switch (reason) {
+        case 'no_face_landmarks':
+        case 'no_face_detection':
+            return 'Blocked (no face)';
+        case 'unmasked_face':
+            return 'Blocked (unmasked face)';
+        case 'invalid_landmarks':
+        case 'invalid_detection':
+            return 'Blocked (tracking invalid)';
+        case 'camera_disconnected':
+        case 'camera_muted':
+        case 'stream_unavailable':
+        case 'frame_stale':
+            return 'Blocked (camera offline)';
+        case 'model_load_failed':
+        case 'models_not_ready':
+            return 'Blocked (models not ready)';
+        case 'segmenter_unavailable':
+            return 'Blocked (segmenter unavailable)';
+        case 'render_error':
+            return 'Blocked (render error)';
+        default:
+            return 'Blocked';
+    }
+}
+
+function failClosed(reason) {
+    safetyGate.reset(reason);
+    clearSafeBlank(isShowBgMode());
+    setSafetyStatus(formatBlockReason(reason), '#ff6b6b');
+}
+
+function hasLiveVideoTrack() {
+    if (!currentStream) return false;
+    const tracks = currentStream.getVideoTracks();
+    return tracks.length > 0 && tracks[0].readyState === 'live' && !tracks[0].muted;
+}
+
+// Initialize MediaPipe models (shared wasm fileset)
+async function initVisionModels() {
     const filesetResolver = await FilesetResolver.forVisionTasks(
         "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.3/wasm"
     );
-    
+
     faceLandmarker = await FaceLandmarker.createFromOptions(filesetResolver, {
         baseOptions: {
-            modelAssetPath: `https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task`,
+            modelAssetPath: "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task",
             delegate: "GPU"
         },
         runningMode: "VIDEO",
-        numFaces: 1
+        numFaces: MAX_FACES,
+        minFaceDetectionConfidence: 0.5,
+        minFacePresenceConfidence: 0.6,
+        minTrackingConfidence: 0.6
     });
-    
+
+    // Independent stateless face detector used to catch any face missed by
+    // FaceLandmarker (e.g. second person entering frame, profile turns, or
+    // tracker drift during occlusion).
+    const detectorModel = "https://storage.googleapis.com/mediapipe-models/face_detector/blaze_face_short_range/float16/1/blaze_face_short_range.tflite";
+    try {
+        faceDetector = await FaceDetector.createFromOptions(filesetResolver, {
+            baseOptions: {
+                modelAssetPath: detectorModel,
+                delegate: "GPU"
+            },
+            runningMode: "VIDEO",
+            minDetectionConfidence: 0.35
+        });
+    } catch {
+        faceDetector = await FaceDetector.createFromOptions(filesetResolver, {
+            baseOptions: {
+                modelAssetPath: detectorModel,
+                delegate: "CPU"
+            },
+            runningMode: "VIDEO",
+            minDetectionConfidence: 0.35
+        });
+    }
+
+    // Optional person/background segmenter (only used when Show BG and Face Only
+    // are both unchecked). Failure here must never block Show BG or Face Only.
+    try {
+        imageSegmenter = await ImageSegmenter.createFromOptions(filesetResolver, {
+            baseOptions: {
+                modelAssetPath: "https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_segmenter/float16/latest/selfie_segmenter.tflite",
+                delegate: "GPU"
+            },
+            runningMode: "VIDEO",
+            outputCategoryMask: false,
+            outputConfidenceMasks: true
+        });
+    } catch {
+        imageSegmenter = null;
+    }
 }
 
-// Initialize ImageSegmenter (person/background mask)
-async function createImageSegmenter() {
-    const filesetResolver = await FilesetResolver.forVisionTasks(
-        "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.3/wasm"
-    );
-    imageSegmenter = await ImageSegmenter.createFromOptions(filesetResolver, {
-        baseOptions: {
-            modelAssetPath: `https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_segmenter/float16/latest/selfie_segmenter.tflite`,
-            delegate: "GPU"
-        },
-        runningMode: "VIDEO",
-        outputCategoryMask: false,
-        outputConfidenceMasks: true
-    });
-}
-
-// Load canonical UV coordinates
 async function loadCanonicalUVs() {
     const response = await fetch('canonical_468_uv.json');
+    if (!response.ok) throw new Error(`Failed to load canonical_468_uv.json (${response.status})`);
     const uvArray = await response.json();
     canonicalUVs = new Float32Array(uvArray);
     if (canonicalUVs.length !== 468 * 2) {
@@ -241,33 +313,41 @@ async function loadCanonicalUVs() {
     }
 }
 
-// Load triangulation indices
 async function loadTriangulation() {
     const response = await fetch('triangulation_468.json');
+    if (!response.ok) throw new Error(`Failed to load triangulation_468.json (${response.status})`);
     const triArray = await response.json();
     TRI = new Uint16Array(triArray);
 }
 
 // Initialize WebGL resources
 function initWebGL() {
-    if (webglInitialized) return;
-    
-    // Set texture upload flip (fixes upside-down video)
+    if (webglInitialized || webglLost) return webglInitialized;
+
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
-    
-    // Create shader programs
+
     programPassA = createProgram(vertexShaderPassA, fragmentShaderPassA);
     programPassB = createProgram(vertexShaderPassB, fragmentShaderPassB);
     programBlit = createProgram(vertexShaderBlit, fragmentShaderBlit);
     programMasked = createProgram(vertexShaderBlit, fragmentShaderMasked);
     programScramble = createProgram(vertexShaderBlit, fragmentShaderScramble);
-    
-    // Create framebuffers and textures
+
+    if (!programPassA || !programPassB || !programBlit || !programMasked || !programScramble) {
+        webglInitialized = false;
+        clearOpaqueBlack();
+        return false;
+    }
+
     ({ fbo: fboCanon, texture: texCanon } = createFramebuffer(CANON_SIZE, CANON_SIZE));
     ({ fbo: fboSmall, texture: texSmall } = createFramebuffer(TILES_U, TILES_V));
     ({ fbo: fboScramble, texture: texScramble } = createFramebuffer(TILES_U, TILES_V));
 
-    // Shared fullscreen quad VBO — reused by all fullscreen-blit helpers
+    if (!fboCanon || !fboSmall || !fboScramble) {
+        webglInitialized = false;
+        clearOpaqueBlack();
+        return false;
+    }
+
     quadVBO = gl.createBuffer();
     gl.bindBuffer(gl.ARRAY_BUFFER, quadVBO);
     gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([
@@ -276,8 +356,7 @@ function initWebGL() {
         -1,  1,  0, 1,
          1,  1,  1, 1
     ]), gl.STATIC_DRAW);
-    
-    // Create camera texture
+
     cameraTexture = gl.createTexture();
     gl.bindTexture(gl.TEXTURE_2D, cameraTexture);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
@@ -285,48 +364,47 @@ function initWebGL() {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
 
-	webglInitialized = true;
-
-    // Create mask texture
     maskTexture = gl.createTexture();
     gl.bindTexture(gl.TEXTURE_2D, maskTexture);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+
+    webglInitialized = true;
+    clearSafeBlank(isShowBgMode());
+    return true;
 }
 
-// Create shader program
 function createProgram(vertexSource, fragmentSource) {
     const vertexShader = compileShader(gl.VERTEX_SHADER, vertexSource);
     const fragmentShader = compileShader(gl.FRAGMENT_SHADER, fragmentSource);
-    
+    if (!vertexShader || !fragmentShader) return null;
+
     const program = gl.createProgram();
     gl.attachShader(program, vertexShader);
     gl.attachShader(program, fragmentShader);
     gl.linkProgram(program);
-    
+
     if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
         return null;
     }
-    
+
     return program;
 }
 
-// Compile shader
 function compileShader(type, source) {
     const shader = gl.createShader(type);
     gl.shaderSource(shader, source);
     gl.compileShader(shader);
-    
+
     if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
         return null;
     }
-    
+
     return shader;
 }
 
-// Create framebuffer with texture
 function createFramebuffer(width, height) {
     const texture = gl.createTexture();
     gl.bindTexture(gl.TEXTURE_2D, texture);
@@ -335,38 +413,38 @@ function createFramebuffer(width, height) {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-    
+
     const fbo = gl.createFramebuffer();
     gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
     gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture, 0);
-    
-    if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
-    }
-    
+
+    const complete = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-    
+    if (!complete) {
+        return { fbo: null, texture: null };
+    }
+
     return { fbo, texture };
 }
 
 // Enumerate available cameras (cross-platform)
 async function getCameras() {
-	const devices = await navigator.mediaDevices.enumerateDevices();
-	return devices.filter(d => d.kind === 'videoinput');
+    const devices = await navigator.mediaDevices.enumerateDevices();
+    return devices.filter(d => d.kind === 'videoinput');
 }
 
 // Populate selector with available cameras
 async function populateCameraList() {
-	if (!cameraSelect) return;
-	const cameras = await getCameras();
-	cameraSelect.innerHTML = '';
+    if (!cameraSelect) return;
+    const cameras = await getCameras();
+    cameraSelect.innerHTML = '';
 
-	// Determine currently active device
-	let activeId = null;
-	if (currentStream) {
-		const track = currentStream.getVideoTracks()[0];
-		const settings = track.getSettings ? track.getSettings() : {};
-		activeId = settings.deviceId || null;
-	}
+    let activeId = null;
+    if (currentStream) {
+        const track = currentStream.getVideoTracks()[0];
+        const settings = track && track.getSettings ? track.getSettings() : {};
+        activeId = settings.deviceId || null;
+    }
 
     cameras.forEach((cam, idx) => {
         const opt = document.createElement('option');
@@ -374,157 +452,342 @@ async function populateCameraList() {
         const label = cam.label || `Camera ${idx + 1}`;
         const short = label.length > 12 ? label.slice(0, 12) + '…' : label;
         opt.text = short;
-		if (activeId && cam.deviceId === activeId) opt.selected = true;
-		cameraSelect.appendChild(opt);
-	});
+        if (activeId && cam.deviceId === activeId) opt.selected = true;
+        cameraSelect.appendChild(opt);
+    });
 }
 
-// Stop current camera stream
-function stopCamera() {
-	if (currentStream) {
-		currentStream.getTracks().forEach(t => t.stop());
-		currentStream = null;
-	}
-	webcamRunning = false;
+function clearReconnectTimer() {
+    if (reconnectTimer !== null) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+    }
+}
+
+function scheduleReconnect() {
+    if (!visionModelsReady || reconnectTimer !== null) return;
+    reconnectTimer = setTimeout(async () => {
+        reconnectTimer = null;
+        if (hasLiveVideoTrack()) return;
+        await startCamera(preferredDeviceId, { silent: true });
+    }, RECONNECT_DELAY_MS);
+}
+
+// Stop current camera stream and immediately fail closed
+function stopCamera(reason = 'camera_stopped') {
+    if (rafId !== null) {
+        cancelAnimationFrame(rafId);
+        rafId = null;
+    }
+    clearReconnectTimer();
+    webcamRunning = false;
+    lastVideoTime = -1;
+    lastNewFrameWallMs = 0;
+
+    if (currentStream) {
+        currentStream.getTracks().forEach(t => {
+            t.onended = null;
+            t.onmute = null;
+            t.onunmute = null;
+            t.stop();
+        });
+        currentStream = null;
+    }
+    video.srcObject = null;
+    failClosed(reason);
 }
 
 // Start webcam (optionally with a specific deviceId)
-async function startCamera(deviceId = null) {
-	try {
-		let constraints = { video: { width: 640, height: 480 } };
-		if (deviceId) constraints = { video: { deviceId: { exact: deviceId }, width: 640, height: 480 } };
+async function startCamera(deviceId = null, { silent = false } = {}) {
+    const sessionId = ++cameraSessionId;
+    preferredDeviceId = deviceId;
+    stopCamera('starting_camera');
 
-		const stream = await navigator.mediaDevices.getUserMedia(constraints);
-		currentStream = stream;
-		video.srcObject = stream;
+    if (!visionModelsReady) {
+        failClosed('models_not_ready');
+        return;
+    }
 
-		video.addEventListener('loadeddata', () => {
-			webcamRunning = true;
-			canvas.width = video.videoWidth;
-			canvas.height = video.videoHeight;
+    try {
+        let constraints = { video: { width: 640, height: 480 } };
+        if (deviceId) {
+            constraints = { video: { deviceId: { exact: deviceId }, width: 640, height: 480 } };
+        }
 
-			initWebGL();
-			predictWebcam();
-		});
+        const stream = await navigator.mediaDevices.getUserMedia(constraints);
+        if (sessionId !== cameraSessionId) {
+            stream.getTracks().forEach(t => t.stop());
+            return;
+        }
 
-		// Populate selector after permission granted (labels available)
-		await populateCameraList();
-	} catch (err) {
-		// Fallback: try default camera if exact match fails
-		if (deviceId) {
-			return startCamera(null);
-		}
-		alert('Please allow camera access');
-	}
+        currentStream = stream;
+        const [videoTrack] = stream.getVideoTracks();
+        if (videoTrack) {
+            videoTrack.onmute = () => {
+                if (sessionId !== cameraSessionId) return;
+                failClosed('camera_muted');
+            };
+            videoTrack.onunmute = () => {
+                if (sessionId !== cameraSessionId) return;
+                safetyGate.reset('camera_resumed');
+            };
+            videoTrack.onended = () => {
+                if (sessionId !== cameraSessionId) return;
+                stopCamera('camera_disconnected');
+                scheduleReconnect();
+            };
+        }
+
+        let started = false;
+        const beginLoop = () => {
+            if (started || sessionId !== cameraSessionId) return;
+            if (!video.videoWidth || !video.videoHeight) return;
+            started = true;
+
+            canvas.width = video.videoWidth;
+            canvas.height = video.videoHeight;
+            if (!initWebGL()) {
+                failClosed('render_error');
+                return;
+            }
+            failClosed('camera_started');
+            webcamRunning = true;
+            lastVideoTime = -1;
+            lastNewFrameWallMs = performance.now();
+            predictWebcam(sessionId);
+        };
+
+        video.addEventListener('loadeddata', beginLoop, { once: true });
+        video.srcObject = stream;
+        if (video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) {
+            beginLoop();
+        }
+
+        await populateCameraList();
+    } catch {
+        if (sessionId !== cameraSessionId) return;
+        if (deviceId) {
+            return startCamera(null, { silent });
+        }
+        failClosed('camera_disconnected');
+        if (silent) {
+            scheduleReconnect();
+        } else {
+            alert('Please allow camera access');
+        }
+    }
 }
 
-// One-time selector change handler
-function setupCameraSelector() {
-	if (!cameraSelect) return;
-	cameraSelect.addEventListener('change', async () => {
-		const id = cameraSelect.value;
-		stopCamera();
-		await startCamera(id);
-	});
+function setupControlsAndLifecycle() {
+    if (cameraSelect) {
+        cameraSelect.addEventListener('change', async () => {
+            const id = cameraSelect.value;
+            await startCamera(id);
+        });
+    }
+
+    const onModeChange = () => {
+        failClosed('mode_changed');
+    };
+    if (showBgToggle) showBgToggle.addEventListener('change', onModeChange);
+    if (faceOnlyToggle) faceOnlyToggle.addEventListener('change', onModeChange);
+
+    for (const evt of ['emptied', 'stalled', 'waiting', 'pause', 'error']) {
+        video.addEventListener(evt, () => {
+            if (!webcamRunning) return;
+            failClosed('stream_unavailable');
+        });
+    }
+
+    canvas.addEventListener('webglcontextlost', (e) => {
+        e.preventDefault();
+        webglLost = true;
+        webglInitialized = false;
+        safetyGate.reset('webgl_lost');
+        setSafetyStatus('Blocked (GPU reset)', '#ff6b6b');
+    });
+
+    canvas.addEventListener('webglcontextrestored', () => {
+        webglLost = false;
+        initWebGL();
+        failClosed('webgl_restored');
+    });
+
+    document.addEventListener('visibilitychange', () => {
+        if (!document.hidden) {
+            safetyGate.reset('window_resumed');
+        }
+    });
+
+    if (navigator.mediaDevices && navigator.mediaDevices.addEventListener) {
+        navigator.mediaDevices.addEventListener('devicechange', async () => {
+            try {
+                await populateCameraList();
+            } catch {
+                // Ignore enumeration errors during hot-unplug transitions.
+            }
+            if (visionModelsReady && !hasLiveVideoTrack()) {
+                failClosed('camera_disconnected');
+                scheduleReconnect();
+            }
+        });
+    }
 }
 
 // Main prediction loop
-async function predictWebcam() {
-    if (!webcamRunning) return;
-    
-    let startTimeMs = performance.now();
+function predictWebcam(sessionId) {
+    if (sessionId !== cameraSessionId || !webcamRunning) return;
+    rafId = requestAnimationFrame(() => predictWebcam(sessionId));
+
+    const now = performance.now();
+
+    // Fail closed immediately if models, WebGL, or camera stream are unhealthy.
+    if (
+        !visionModelsReady ||
+        !webglInitialized ||
+        webglLost ||
+        !hasLiveVideoTrack() ||
+        video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA ||
+        !video.videoWidth ||
+        !video.videoHeight
+    ) {
+        failClosed('stream_unavailable');
+        return;
+    }
 
     // Rotate geometry and color keys independently on their jittered schedules
     const scrambleOn = scrambleToggle && scrambleToggle.checked;
     if (scrambleOn) {
-        if (rotateGeomKeyIfNeeded(startTimeMs))  refreshDisplacements();
-        if (rotateColorKeyIfNeeded(startTimeMs)) boundaryMaskTs = startTimeMs;
+        if (rotateGeomKeyIfNeeded(now))  refreshDisplacements();
+        if (rotateColorKeyIfNeeded(now)) boundaryMaskTs = now;
     }
-    
-    // Only process if new frame
-    if (lastVideoTime !== video.currentTime) {
-        lastVideoTime = video.currentTime;
-        
-        // Detect face landmarks
-        const results = faceLandmarker.detectForVideo(video, startTimeMs);
-        
-        // Update camera texture
-        gl.bindTexture(gl.TEXTURE_2D, cameraTexture);
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, video);
-        
-        // Check if face-only mode is enabled
-        const faceOnlyMode = faceOnlyToggle && faceOnlyToggle.checked;
-        const showBgMode = showBgToggle && showBgToggle.checked;
-        
-        // Optional: draw the full camera background instead of chroma green
-        let drewMasked = false;
-        if (showBgMode) {
-            gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-            gl.viewport(0, 0, canvas.width, canvas.height);
-            gl.clear(gl.COLOR_BUFFER_BIT);
-            drawFullscreenQuad(programBlit, cameraTexture, canvas.width, canvas.height);
-        } else if (!faceOnlyMode) {
-            if (imageSegmenter) {
-                const seg = imageSegmenter.segmentForVideo(video, startTimeMs);
-                if (seg && seg.confidenceMasks && seg.confidenceMasks.length > 0) {
-                    // Assume index 1 is person; if only one mask, use that
-                    const maskTex = seg.confidenceMasks[Math.min(1, seg.confidenceMasks.length - 1)];
-                    const maskData = maskTex.getAsFloat32Array();
-                    const mw = maskTex.width;
-                    const mh = maskTex.height;
-                    const rgba = new Uint8Array(mw * mh * 4);
-                    for (let i = 0; i < maskData.length; i++) {
-                        const a = Math.max(0, Math.min(255, Math.round(maskData[i] * 255)));
-                        const o = i * 4;
-                        rgba[o+0] = 255; rgba[o+1] = 255; rgba[o+2] = 255; rgba[o+3] = a;
-                    }
-                    gl.bindTexture(gl.TEXTURE_2D, maskTexture);
-                    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, mw, mh, 0, gl.RGBA, gl.UNSIGNED_BYTE, rgba);
-                    // Draw masked video background over green clear for chroma key
-                    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-                    gl.viewport(0, 0, canvas.width, canvas.height);
-                    gl.clearColor(0.0, 1.0, 0.0, 1.0); // chroma green
-                    gl.clear(gl.COLOR_BUFFER_BIT);
-                    gl.enable(gl.BLEND);
-                    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
-                    drawMaskedVideo();
-                    gl.disable(gl.BLEND);
-                    drewMasked = true;
+
+    // Detect silently frozen/stalled camera feeds
+    if (lastVideoTime === video.currentTime) {
+        if (lastNewFrameWallMs > 0 && now - lastNewFrameWallMs > STALE_FRAME_MS) {
+            failClosed('frame_stale');
+        }
+        return;
+    }
+
+    lastVideoTime = video.currentTime;
+    lastNewFrameWallMs = now;
+
+    // Handle mid-stream resolution changes safely
+    if (canvas.width !== video.videoWidth || canvas.height !== video.videoHeight) {
+        canvas.width = video.videoWidth;
+        canvas.height = video.videoHeight;
+        safetyGate.reset('resolution_changed');
+    }
+
+    const detectTs = Math.max(Math.floor(now), lastDetectTimestampMs + 1);
+    lastDetectTimestampMs = detectTs;
+
+    const showBgMode = isShowBgMode();
+    const faceOnlyMode = isFaceOnlyMode();
+
+    try {
+        if (showBgMode || !faceOnlyMode) {
+            // Any mode that shows room/body pixels MUST pass fail-closed checks
+            // before raw camera pixels are ever drawn to the screen framebuffer.
+            const landmarkerResults = faceLandmarker.detectForVideo(video, detectTs);
+            const detectorResults = faceDetector.detectForVideo(video, detectTs);
+
+            const frameCheck = evaluateBackgroundFrame({
+                rawLandmarks: landmarkerResults && landmarkerResults.faceLandmarks,
+                rawDetections: detectorResults && detectorResults.detections,
+                frameWidth: video.videoWidth,
+                frameHeight: video.videoHeight,
+                requireDetector: true,
+            });
+            const verdict = safetyGate.update(frameCheck);
+
+            if (!verdict.allowVideo) {
+                clearSafeBlank(showBgMode);
+                if (verdict.reason === 'locking') {
+                    setSafetyStatus(`Locking ${verdict.streak}/${verdict.required}…`, '#f5c542');
+                } else {
+                    setSafetyStatus(formatBlockReason(verdict.reason), '#ff6b6b');
                 }
+                return;
             }
-            if (!drewMasked) {
-                // Fallback: draw regular video background
-                gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-                gl.viewport(0, 0, canvas.width, canvas.height);
-                gl.clear(gl.COLOR_BUFFER_BIT);
+
+            // Frame is verified: upload camera frame and composite background + ALL faces.
+            gl.bindTexture(gl.TEXTURE_2D, cameraTexture);
+            gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, video);
+
+            if (showBgMode) {
+                clearOpaqueBlack();
                 drawFullscreenQuad(programBlit, cameraTexture, canvas.width, canvas.height);
+            } else {
+                // Segmented person mode: never fall back to raw unmasked background.
+                if (!imageSegmenter) {
+                    failClosed('segmenter_unavailable');
+                    return;
+                }
+                const seg = imageSegmenter.segmentForVideo(video, detectTs);
+                if (!seg || !seg.confidenceMasks || seg.confidenceMasks.length === 0) {
+                    failClosed('segmenter_unavailable');
+                    return;
+                }
+                const maskTex = seg.confidenceMasks[Math.min(1, seg.confidenceMasks.length - 1)];
+                const maskData = maskTex.getAsFloat32Array();
+                const mw = maskTex.width;
+                const mh = maskTex.height;
+                const rgba = new Uint8Array(mw * mh * 4);
+                for (let i = 0; i < maskData.length; i++) {
+                    const a = Math.max(0, Math.min(255, Math.round(maskData[i] * 255)));
+                    const o = i * 4;
+                    rgba[o + 0] = 255;
+                    rgba[o + 1] = 255;
+                    rgba[o + 2] = 255;
+                    rgba[o + 3] = a;
+                }
+                gl.bindTexture(gl.TEXTURE_2D, maskTexture);
+                gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, mw, mh, 0, gl.RGBA, gl.UNSIGNED_BYTE, rgba);
+                clearChromaGreen();
+                gl.enable(gl.BLEND);
+                gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+                drawMaskedVideo();
+                gl.disable(gl.BLEND);
             }
+
+            for (const landmarks of verdict.faces) {
+                renderPixelatedFace(landmarks);
+            }
+
+            const count = verdict.faces.length;
+            setSafetyStatus(
+                count === 1 ? 'Protected (1 face)' : `Protected (${count} faces)`,
+                '#6ee7b7'
+            );
         } else {
-            // Face-only mode: clear to chroma green for keying
-            gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-            gl.viewport(0, 0, canvas.width, canvas.height);
-            gl.clearColor(0.0, 1.0, 0.0, 1.0); // chroma green background
-            gl.clear(gl.COLOR_BUFFER_BIT);
+            // Face-only mode: never draws raw camera background.
+            clearChromaGreen();
+            const landmarkerResults = faceLandmarker.detectForVideo(video, detectTs);
+            const rawFaces = (landmarkerResults && landmarkerResults.faceLandmarks) || [];
+            const validFaces = rawFaces
+                .map(validateLandmarkFace)
+                .filter(Boolean);
+
+            if (validFaces.length > 0) {
+                gl.bindTexture(gl.TEXTURE_2D, cameraTexture);
+                gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, video);
+                for (const face of validFaces) {
+                    renderPixelatedFace(face.landmarks);
+                }
+                setSafetyStatus('Face Only', '#6ee7b7');
+            } else {
+                setSafetyStatus('Face Only (blank)', '#9ca3af');
+            }
         }
-        
-        if (results.faceLandmarks && results.faceLandmarks.length > 0) {
-            const landmarks = results.faceLandmarks[0];
-            
-            // Render pixelated face effect
-            renderPixelatedFace(landmarks);
-        }
+    } catch {
+        // Any exception during detection or multi-face rendering overwrites the
+        // default framebuffer before the browser composites this frame.
+        failClosed('render_error');
     }
-    
-    // Continue loop
-    requestAnimationFrame(predictWebcam);
 }
 
-// ---------------------------------------------------------------------------
-// Anti-reconstruction: scramble pass helper
-//
-// Draws a fullscreen quad using programScramble, passing the subkey-derived
-// entropy as a vec4 uniform so the GPU-side hash changes every rotation.
-// ---------------------------------------------------------------------------
 function drawScramblePass(srcTexture) {
     gl.useProgram(programScramble);
     gl.bindBuffer(gl.ARRAY_BUFFER, quadVBO);
@@ -541,7 +804,6 @@ function drawScramblePass(srcTexture) {
     gl.uniform1i(gl.getUniformLocation(programScramble, 'uTex'), 0);
     gl.uniform2f(gl.getUniformLocation(programScramble, 'uTileGrid'), TILES_U, TILES_V);
 
-    // Color subkey — independent from geometry subkey
     gl.uniform4f(
         gl.getUniformLocation(programScramble, 'uScrambleKey'),
         (subKeyColor[0] >>> 0) / 4294967296,
@@ -550,7 +812,6 @@ function drawScramblePass(srcTexture) {
         (subKeyColor[3] >>> 0) / 4294967296
     );
 
-    // Boundary mask: 1.0 immediately after color-key rotation, decays to 0
     gl.uniform1f(
         gl.getUniformLocation(programScramble, 'uBoundaryMask'),
         getBoundaryMask(performance.now())
@@ -566,6 +827,7 @@ function renderPixelatedFace(landmarks) {
     // PASS A: Unwrap camera to canonical UV space
     gl.bindFramebuffer(gl.FRAMEBUFFER, fboCanon);
     gl.viewport(0, 0, CANON_SIZE, CANON_SIZE);
+    gl.clearColor(0.0, 0.0, 0.0, 0.0);
     gl.clear(gl.COLOR_BUFFER_BIT);
 
     renderFaceMesh(programPassA, landmarks, TRI, cameraTexture, true);
@@ -573,15 +835,16 @@ function renderPixelatedFace(landmarks) {
     // PIXELATION: Downsample canonical to tile grid size
     gl.bindFramebuffer(gl.FRAMEBUFFER, fboSmall);
     gl.viewport(0, 0, TILES_U, TILES_V);
+    gl.clearColor(0.0, 0.0, 0.0, 0.0);
     gl.clear(gl.COLOR_BUFFER_BIT);
     drawFullscreenQuad(programBlit, texCanon, TILES_U, TILES_V);
 
     // Choose upsample source: scrambled tiles or plain tiles
     let upsampleTex = texSmall;
     if (scrambleOn) {
-        // SCRAMBLE: permute tiles + remap colors (anti-reconstruction)
         gl.bindFramebuffer(gl.FRAMEBUFFER, fboScramble);
         gl.viewport(0, 0, TILES_U, TILES_V);
+        gl.clearColor(0.0, 0.0, 0.0, 0.0);
         gl.clear(gl.COLOR_BUFFER_BIT);
         drawScramblePass(texSmall);
         upsampleTex = texScramble;
@@ -594,6 +857,7 @@ function renderPixelatedFace(landmarks) {
 
     gl.bindFramebuffer(gl.FRAMEBUFFER, fboCanon);
     gl.viewport(0, 0, CANON_SIZE, CANON_SIZE);
+    gl.clearColor(0.0, 0.0, 0.0, 0.0);
     gl.clear(gl.COLOR_BUFFER_BIT);
     drawFullscreenQuad(programBlit, upsampleTex, CANON_SIZE, CANON_SIZE);
 
@@ -601,7 +865,6 @@ function renderPixelatedFace(landmarks) {
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     gl.viewport(0, 0, canvas.width, canvas.height);
 
-    // Enable depth test for proper occlusion
     gl.enable(gl.DEPTH_TEST);
     gl.depthFunc(gl.LEQUAL);
     gl.clear(gl.DEPTH_BUFFER_BIT);
@@ -618,9 +881,9 @@ function renderPixelatedFace(landmarks) {
 // Render face mesh with specified shader program
 function renderFaceMesh(program, landmarks, triIndexBuffer, texture, isPassA) {
     gl.useProgram(program);
-    
+
     const W = canvas.width, H = canvas.height;
-    
+
     // Compute face center for scaling
     let centerX = 0, centerY = 0;
     for (let i = 0; i < 468; i++) {
@@ -629,7 +892,7 @@ function renderFaceMesh(program, landmarks, triIndexBuffer, texture, isPassA) {
     }
     centerX = (centerX / 468) * W;
     centerY = (centerY / 468) * H;
-    
+
     // Compute z range this frame (MediaPipe: negative toward camera)
     let zmin = 1e9, zmax = -1e9;
     for (let i = 0; i < 468; i++) {
@@ -638,8 +901,7 @@ function renderFaceMesh(program, landmarks, triIndexBuffer, texture, isPassA) {
         if (z > zmax) zmax = z;
     }
     const zEps = 1e-6;
-    
-    // Build vertex data: [sx, sy, szNDC, u, v] (5 floats)
+
     const VERTS = new Float32Array(triIndexBuffer.length * 5);
 
     const scrambleOn = scrambleToggle && scrambleToggle.checked;
@@ -649,37 +911,34 @@ function renderFaceMesh(program, landmarks, triIndexBuffer, texture, isPassA) {
         const i = triIndexBuffer[t];
         const lm = landmarks[i];
 
-        // Extend only downward (chin area), keep X and top Y unchanged
-        let sx = lm.x * W;
+        let sx = centerX + (lm.x * W - centerX) * FACE_SCALE_X;
         let sy = lm.y * H;
 
-        // Only scale Y downward (below center)
         if (sy > centerY) {
             sy = centerY + (sy - centerY) * FACE_SCALE_Y_DOWN;
+        } else {
+            sy = centerY + (sy - centerY) * FACE_SCALE_Y_UP;
         }
 
-        // Anti-reconstruction: apply geometry distortion (lerp prev→curr)
         if (scrambleOn) {
             const di = i * 3;
             const dx = displacePrev[di + 0] * (1 - blend) + displaceCurr[di + 0] * blend;
             const dy = displacePrev[di + 1] * (1 - blend) + displaceCurr[di + 1] * blend;
-            const dz = displacePrev[di + 2] * (1 - blend) + displaceCurr[di + 2] * blend;
             sx += dx * W;
             sy += dy * H;
         }
 
-        // Normalize z to NDC [-1..1] so near (more negative) is closer
-        const znorm = (lm.z - zmax) / ((zmin - zmax) + zEps); // 0..1 with 1 = nearest
-        let szNDC = -1.0 + 2.0 * (1.0 - znorm);               // map so nearer → smaller z
+        const znorm = (lm.z - zmax) / ((zmin - zmax) + zEps);
+        let szNDC = -1.0 + 2.0 * (1.0 - znorm);
         if (scrambleOn) {
             const di = i * 3;
             const dz = displacePrev[di + 2] * (1 - blend) + displaceCurr[di + 2] * blend;
             szNDC += dz;
         }
-        
+
         const u = canonicalUVs[i * 2 + 0];
         const v = canonicalUVs[i * 2 + 1];
-        
+
         const o = t * 5;
         VERTS[o + 0] = sx;
         VERTS[o + 1] = sy;
@@ -687,39 +946,32 @@ function renderFaceMesh(program, landmarks, triIndexBuffer, texture, isPassA) {
         VERTS[o + 3] = u;
         VERTS[o + 4] = v;
     }
-    
-    // Create and bind vertex buffer
+
     const vbo = gl.createBuffer();
     gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
     gl.bufferData(gl.ARRAY_BUFFER, VERTS, gl.DYNAMIC_DRAW);
-    
-    // Set attributes
-    const aScreenPos = gl.getAttribLocation(program, 'aScreenPos'); // now vec3
+
+    const aScreenPos = gl.getAttribLocation(program, 'aScreenPos');
     const aCanonUV = gl.getAttribLocation(program, 'aCanonUV');
-    
+
     gl.enableVertexAttribArray(aScreenPos);
     gl.enableVertexAttribArray(aCanonUV);
-    
-    const stride = 20; // 5 floats * 4 bytes
+
+    const stride = 20;
     gl.vertexAttribPointer(aScreenPos, 3, gl.FLOAT, false, stride, 0);
     gl.vertexAttribPointer(aCanonUV, 2, gl.FLOAT, false, stride, 12);
-    
-    // Set uniforms
+
     gl.uniform2f(gl.getUniformLocation(program, 'uCanvasSize'), canvas.width, canvas.height);
-    
-    // Set texture
+
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, texture);
     gl.uniform1i(gl.getUniformLocation(program, isPassA ? 'uCameraTex' : 'uPixelCanonTex'), 0);
-    
-    // Draw as triangles directly from the index stream
+
     gl.drawArrays(gl.TRIANGLES, 0, triIndexBuffer.length);
-    
-    // Cleanup
+
     gl.deleteBuffer(vbo);
 }
 
-// Draw fullscreen quad (for blit operations)
 function drawFullscreenQuad(program, texture, width, height) {
     gl.useProgram(program);
     gl.bindBuffer(gl.ARRAY_BUFFER, quadVBO);
@@ -738,7 +990,6 @@ function drawFullscreenQuad(program, texture, width, height) {
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 }
 
-// Draw video with segmentation mask applied
 function drawMaskedVideo() {
     gl.useProgram(programMasked);
     gl.bindBuffer(gl.ARRAY_BUFFER, quadVBO);
@@ -780,21 +1031,20 @@ uniform sampler2D uCameraTex;
 varying vec2 vScreenUV;
 
 void main() {
-    // flip Y so we sample from the correct part of the video
     gl_FragColor = texture2D(uCameraTex, vec2(vScreenUV.x, 1.0 - vScreenUV.y));
 }
 `;
 
 // PASS B: Rewrap canonical UV to screen
 const vertexShaderPassB = `
-attribute vec3 aScreenPos;   // x,y in pixels, z already normalized to NDC
+attribute vec3 aScreenPos;
 attribute vec2 aCanonUV;
 uniform vec2 uCanvasSize;
 varying vec2 vCanonUV;
 
 void main() {
     vec2 posNDC_xy = (aScreenPos.xy / uCanvasSize) * 2.0 - 1.0;
-    posNDC_xy.y = -posNDC_xy.y;      // geometry flip
+    posNDC_xy.y = -posNDC_xy.y;
     gl_Position = vec4(posNDC_xy, aScreenPos.z, 1.0);
     vCanonUV = aCanonUV;
 }
@@ -835,8 +1085,8 @@ void main() {
 // Masked blit - applies alpha from segmentation mask
 const fragmentShaderMasked = `
 precision mediump float;
-uniform sampler2D uTex;   // camera
-uniform sampler2D uMask;  // rgba mask in alpha
+uniform sampler2D uTex;
+uniform sampler2D uMask;
 varying vec2 vUV;
 
 void main() {
@@ -847,24 +1097,13 @@ void main() {
 }
 `;
 
-// ---------------------------------------------------------------------------
 // Anti-reconstruction: tile scramble + color remap shader
-//
-// Operates on the tiny TILES_U x TILES_V texture. For each tile:
-//   1. Spatially permutes: swaps the sample location with a random neighbor
-//      so the mosaic blocks no longer map 1:1 to real face regions.
-//   2. Applies a per-tile color shift that avoids the green-screen band,
-//      destroying the true skin-tone averages an attacker would need.
-//
-// Both operations are seeded from uScrambleKey (derived from the rotating
-// subkey), so the permutation changes every subkey window.
-// ---------------------------------------------------------------------------
 const fragmentShaderScramble = `
 precision mediump float;
 uniform sampler2D uTex;
-uniform vec2  uTileGrid;      // vec2(TILES_U, TILES_V)
-uniform vec4  uScrambleKey;   // color subkey, independent of geometry key
-uniform float uBoundaryMask;  // [0..1] — 1=just-rotated (black), 0=settled
+uniform vec2  uTileGrid;
+uniform vec4  uScrambleKey;
+uniform float uBoundaryMask;
 varying vec2 vUV;
 
 float hash(vec2 p, float seed) {
@@ -874,7 +1113,6 @@ float hash(vec2 p, float seed) {
 void main() {
     vec2 tileCoord = floor(vUV * uTileGrid);
 
-    // Spatial permutation: offset sample to a random neighboring tile
     float h = hash(tileCoord, uScrambleKey.x);
     vec2 offset = vec2(
         floor(h * 3.0) - 1.0,
@@ -885,28 +1123,40 @@ void main() {
 
     vec4 color = texture2D(uTex, srcUV);
 
-    // Per-tile color remap: shift RGB while suppressing green to avoid
-    // blending into the chroma-key background
     float hShift = hash(tileCoord, uScrambleKey.y) * 0.3 - 0.15;
     float bShift = hash(tileCoord, uScrambleKey.z) * 0.2 - 0.1;
     color.r = clamp(color.r + hShift + bShift, 0.0, 1.0);
     color.g = clamp(color.g - abs(hShift) * 0.5, 0.0, 1.0);
     color.b = clamp(color.b - hShift + bShift, 0.0, 1.0);
 
-    // Boundary mask: briefly fade face tiles to opaque black on key rotation.
-    // Destroys frame-boundary correlations without touching the background.
     gl_FragColor = mix(color, vec4(0.0, 0.0, 0.0, 1.0), uBoundaryMask);
 }
 `;
 
-// Initialize everything
+// Initialize everything — canvas stays opaque black until models load and
+// tracking locks.
 async function init() {
-    setupCameraSelector();
-    await createFaceLandmarker();
-    await createImageSegmenter();
-    await loadCanonicalUVs();
-    await loadTriangulation();
-    await startCamera();
+    canvas.width = 640;
+    canvas.height = 480;
+    clearOpaqueBlack();
+    setSafetyStatus('Loading models…', '#f5c542');
+    setupControlsAndLifecycle();
+
+    try {
+        await Promise.all([
+            initVisionModels(),
+            loadCanonicalUVs(),
+            loadTriangulation(),
+        ]);
+        visionModelsReady = !!(faceLandmarker && faceDetector && canonicalUVs && TRI);
+        if (!visionModelsReady) {
+            throw new Error('Required safety models unavailable');
+        }
+        await startCamera();
+    } catch {
+        visionModelsReady = false;
+        failClosed('model_load_failed');
+    }
 }
 
 init();
