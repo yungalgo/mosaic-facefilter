@@ -3,6 +3,7 @@ import crypto from "crypto";
 import fs from "fs";
 import path from "path";
 import {
+    fragmentShaderFullMosaic,
     fragmentShaderOpaqueBlit,
     fragmentShaderPassA,
     fragmentShaderPassB,
@@ -66,6 +67,7 @@ describe("opaque edge tile shader invariants", () => {
         expect(fragmentShaderPassB).toContain("vec4(rgb, 1.0)");
         expect(fragmentShaderScramble).toContain("vec4(mix(rgb, vec3(0.0), uBoundaryMask), 1.0)");
         expect(fragmentShaderScramble).toContain("if (color.a < 0.5)");
+        expect(fragmentShaderFullMosaic).toContain("vec4(clamp(sumRgb / 16.0, 0.0, 1.0), 1.0)");
     });
 
     test("neither app.js nor processor.js enables alpha blending during Pass B", () => {

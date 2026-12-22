@@ -30,10 +30,10 @@ void main() {
 `;
 
 // TILE DOWNSAMPLE (fboCanon -> fboSmall):
-// Samples a 3x3 grid inside each tile so edge tiles overlapping the canonical UV oval pick up
-// full-brightness unpremultiplied face color (alpha = 1.0) instead of blending with transparent
-// outside-oval pixels. Completely empty outside-oval tiles emit alpha = 0.0 ONLY so the scramble
-// pass can avoid sampling them; upsample and Pass B both force alpha = 1.0 with a solid fallback.
+// Full-tile 4x4 evenly spaced box filter so tile colors stay rock-solid at rest (no 1px shimmer)
+// and edge tiles overlapping the canonical UV oval pick up full-brightness interior face color
+// (alpha = 1.0). Completely empty outside-oval tiles emit alpha = 0.0 ONLY so the scramble pass
+// can avoid sampling them; upsample and Pass B both force alpha = 1.0 with a solid fallback.
 export const fragmentShaderTileDownsample = `
 precision mediump float;
 uniform sampler2D uTex;
@@ -41,12 +41,14 @@ uniform vec2 uTileGrid;
 varying vec2 vUV;
 
 void main() {
-    vec2 stepUV = 0.33 / uTileGrid;
+    vec2 tileSize = 1.0 / uTileGrid;
+    vec2 tileOrigin = floor(vUV * uTileGrid) * tileSize;
     vec3 sumRgb = vec3(0.0);
     float sumA = 0.0;
-    for (int dy = -1; dy <= 1; dy++) {
-        for (int dx = -1; dx <= 1; dx++) {
-            vec2 p = clamp(vUV + vec2(float(dx), float(dy)) * stepUV, vec2(0.0), vec2(1.0));
+    for (int dy = 0; dy < 4; dy++) {
+        for (int dx = 0; dx < 4; dx++) {
+            vec2 offset = vec2((float(dx) + 0.5) * 0.25, (float(dy) + 0.5) * 0.25);
+            vec2 p = clamp(tileOrigin + offset * tileSize, vec2(0.0), vec2(1.0));
             vec4 s = texture2D(uTex, p);
             sumRgb += s.rgb * s.a;
             sumA += s.a;
@@ -183,5 +185,29 @@ void main() {
     rgb.b = clamp(rgb.b - hShift + bShift, 0.0, 1.0);
 
     gl_FragColor = vec4(mix(rgb, vec3(0.0), uBoundaryMask), 1.0);
+}
+`;
+
+// Full-frame chunky opaque mosaic fallback (used when Show BG is enabled and face tracking
+// momentarily drops, e.g. turning far to the side — 0-frame fail-closed privacy without a jarring
+// black screen). Averages a 4x4 grid inside each large block and outputs alpha = 1.0.
+export const fragmentShaderFullMosaic = `
+precision mediump float;
+uniform sampler2D uTex;
+uniform vec2 uGrid;
+varying vec2 vUV;
+
+void main() {
+    vec2 cellSize = 1.0 / uGrid;
+    vec2 cellOrigin = floor(vUV * uGrid) * cellSize;
+    vec3 sumRgb = vec3(0.0);
+    for (int dy = 0; dy < 4; dy++) {
+        for (int dx = 0; dx < 4; dx++) {
+            vec2 offset = vec2((float(dx) + 0.5) * 0.25, (float(dy) + 0.5) * 0.25);
+            vec2 p = clamp(cellOrigin + offset * cellSize, vec2(0.0), vec2(1.0));
+            sumRgb += texture2D(uTex, p).rgb;
+        }
+    }
+    gl_FragColor = vec4(clamp(sumRgb / 16.0, 0.0, 1.0), 1.0);
 }
 `;

@@ -19,6 +19,7 @@ import {
     fragmentShaderPassB,
     vertexShaderBlit,
     fragmentShaderBlit,
+    fragmentShaderFullMosaic,
     fragmentShaderMasked,
     fragmentShaderScramble,
 } from "./shaders.js";
@@ -49,10 +50,14 @@ const CANON_SIZE = 512;      // Canonical UV texture size (stays square)
 const TILES_U = 12;
 const TILES_V = 14;
 
-// Face mesh scale - slight perimeter expansion + chin extension for turn safety
-const FACE_SCALE_X = 1.05;
-const FACE_SCALE_Y_UP = 1.05;
+// Face mesh scale - extend downward slightly for chin coverage (original crisp silhouette)
+const FACE_SCALE_X = 1.0;
+const FACE_SCALE_Y_UP = 1.0;
 const FACE_SCALE_Y_DOWN = 1.1;
+
+// Full-frame fallback mosaic grid when Show BG loses face lock (e.g. deep side turn)
+const FULL_MOSAIC_U = 16;
+const FULL_MOSAIC_V = 12;
 
 // Multi-face tracking & fail-closed safety thresholds
 const MAX_FACES = 5;
@@ -155,12 +160,13 @@ let preferredDeviceId = null;
 const safetyGate = createSafetyGate();
 
 // WebGL resources
-let programPassA, programPassB, programBlit, programDownsample, programOpaqueBlit, programMasked, programScramble;
+let programPassA, programPassB, programBlit, programDownsample, programOpaqueBlit, programFullMosaic, programMasked, programScramble;
 let fboCanon, texCanon, fboSmall, texSmall, fboScramble, texScramble;
 let cameraTexture, maskTexture;
 let quadVBO = null;
 let canonicalUVs = null;
 let TRI = null;
+let smoothedFaces = [];
 
 // Anti-reconstruction: per-vertex displacement state
 let displaceCurr = new Float32Array(468 * 3);
@@ -248,9 +254,52 @@ function formatBlockReason(reason) {
 }
 
 function failClosed(reason) {
+    smoothedFaces = [];
     safetyGate.reset(reason);
     clearSafeBlank(isShowBgMode());
     setSafetyStatus(formatBlockReason(reason), '#ff6b6b');
+}
+
+// Velocity-adaptive landmark smoother: freezes micro-jitter when sitting still so mosaic
+// panels never shimmer or crawl, while tracking fast head turns with near-zero lag.
+function smoothFaces(rawFaces) {
+    if (!rawFaces || rawFaces.length === 0) {
+        smoothedFaces = [];
+        return [];
+    }
+    if (smoothedFaces.length !== rawFaces.length) {
+        smoothedFaces = rawFaces.map((face) => face.map((p) => ({ x: p.x, y: p.y, z: p.z })));
+        return smoothedFaces;
+    }
+    for (let f = 0; f < rawFaces.length; f++) {
+        const curr = rawFaces[f];
+        const prev = smoothedFaces[f];
+        let sumDisp = 0;
+        for (let i = 0; i < 468; i++) {
+            const dx = curr[i].x - prev[i].x;
+            const dy = curr[i].y - prev[i].y;
+            sumDisp += Math.hypot(dx, dy);
+        }
+        const avgDisp = sumDisp / 468;
+        let alpha;
+        if (avgDisp < 0.0014) {
+            alpha = 0.06;
+        } else if (avgDisp < 0.0028) {
+            alpha = 0.16;
+        } else if (avgDisp >= 0.014) {
+            alpha = 0.96;
+        } else {
+            const t = (avgDisp - 0.0028) / (0.014 - 0.0028);
+            alpha = 0.16 + t * (0.96 - 0.16);
+        }
+        const inv = 1.0 - alpha;
+        for (let i = 0; i < 468; i++) {
+            prev[i].x = prev[i].x * inv + curr[i].x * alpha;
+            prev[i].y = prev[i].y * inv + curr[i].y * alpha;
+            prev[i].z = prev[i].z * inv + curr[i].z * alpha;
+        }
+    }
+    return smoothedFaces;
 }
 
 function hasLiveVideoTrack() {
@@ -273,8 +322,8 @@ async function initVisionModels() {
         runningMode: "VIDEO",
         numFaces: MAX_FACES,
         minFaceDetectionConfidence: 0.5,
-        minFacePresenceConfidence: 0.6,
-        minTrackingConfidence: 0.6
+        minFacePresenceConfidence: 0.5,
+        minTrackingConfidence: 0.5
     });
 
     // Independent stateless face detector used to catch any face missed by
@@ -346,10 +395,11 @@ function initWebGL() {
     programBlit = createProgram(vertexShaderBlit, fragmentShaderBlit);
     programDownsample = createProgram(vertexShaderBlit, fragmentShaderTileDownsample);
     programOpaqueBlit = createProgram(vertexShaderBlit, fragmentShaderOpaqueBlit);
+    programFullMosaic = createProgram(vertexShaderBlit, fragmentShaderFullMosaic);
     programMasked = createProgram(vertexShaderBlit, fragmentShaderMasked);
     programScramble = createProgram(vertexShaderBlit, fragmentShaderScramble);
 
-    if (!programPassA || !programPassB || !programBlit || !programDownsample || !programOpaqueBlit || !programMasked || !programScramble) {
+    if (!programPassA || !programPassB || !programBlit || !programDownsample || !programOpaqueBlit || !programFullMosaic || !programMasked || !programScramble) {
         webglInitialized = false;
         clearOpaqueBlack();
         return false;
@@ -720,11 +770,20 @@ function predictWebcam(sessionId) {
             const verdict = safetyGate.update(frameCheck);
 
             if (!verdict.allowVideo) {
-                clearSafeBlank(showBgMode);
+                smoothedFaces = [];
+                if (showBgMode) {
+                    // Graceful 0-frame fail-closed fallback: pixelate the entire frame into
+                    // chunky 16x12 opaque mosaic blocks instead of flashing to dead black.
+                    gl.bindTexture(gl.TEXTURE_2D, cameraTexture);
+                    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, video);
+                    drawFullFrameMosaic();
+                } else {
+                    clearSafeBlank(false);
+                }
                 if (verdict.reason === 'locking') {
                     setSafetyStatus(`Locking ${verdict.streak}/${verdict.required}…`, '#f5c542');
                 } else {
-                    setSafetyStatus(formatBlockReason(verdict.reason), '#ff6b6b');
+                    setSafetyStatus(showBgMode ? 'Full Mosaic Shield' : formatBlockReason(verdict.reason), '#f5c542');
                 }
                 return;
             }
@@ -769,7 +828,8 @@ function predictWebcam(sessionId) {
                 gl.disable(gl.BLEND);
             }
 
-            for (const landmarks of verdict.faces) {
+            const stableFaces = smoothFaces(verdict.faces);
+            for (const landmarks of stableFaces) {
                 renderPixelatedFace(landmarks);
             }
 
@@ -790,11 +850,13 @@ function predictWebcam(sessionId) {
             if (validFaces.length > 0) {
                 gl.bindTexture(gl.TEXTURE_2D, cameraTexture);
                 gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, video);
-                for (const face of validFaces) {
-                    renderPixelatedFace(face.landmarks);
+                const stableFaces = smoothFaces(validFaces.map(f => f.landmarks));
+                for (const landmarks of stableFaces) {
+                    renderPixelatedFace(landmarks);
                 }
                 setSafetyStatus('Face Only', '#6ee7b7');
             } else {
+                smoothedFaces = [];
                 setSafetyStatus('Face Only (blank)', '#9ca3af');
             }
         }
@@ -833,6 +895,29 @@ function drawScramblePass(srcTexture) {
         gl.getUniformLocation(programScramble, 'uBoundaryMask'),
         getBoundaryMask(performance.now())
     );
+
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+}
+
+function drawFullFrameMosaic() {
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(0, 0, canvas.width, canvas.height);
+    gl.disable(gl.DEPTH_TEST);
+    gl.disable(gl.BLEND);
+    gl.useProgram(programFullMosaic);
+    gl.bindBuffer(gl.ARRAY_BUFFER, quadVBO);
+
+    const aPos = gl.getAttribLocation(programFullMosaic, 'aPos');
+    const aUV  = gl.getAttribLocation(programFullMosaic, 'aUV');
+    gl.enableVertexAttribArray(aPos);
+    gl.enableVertexAttribArray(aUV);
+    gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 16, 0);
+    gl.vertexAttribPointer(aUV,  2, gl.FLOAT, false, 16, 8);
+
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, cameraTexture);
+    gl.uniform1i(gl.getUniformLocation(programFullMosaic, 'uTex'), 0);
+    gl.uniform2f(gl.getUniformLocation(programFullMosaic, 'uGrid'), FULL_MOSAIC_U, FULL_MOSAIC_V);
 
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 }
@@ -906,10 +991,11 @@ function renderPixelatedFace(landmarks) {
     gl.clear(gl.COLOR_BUFFER_BIT);
     drawFullscreenQuad(programOpaqueBlit, upsampleTex, CANON_SIZE, CANON_SIZE);
 
-    // PASS B: Rewrap canonical UV to screen space — strictly opaque (no alpha blending!)
+    // PASS B: Rewrap canonical UV to screen space — LINEAR on 512x512 upsampled canvas for
+    // smooth edges without NEAREST snapping jumps, strictly opaque (no alpha blending!).
     gl.bindTexture(gl.TEXTURE_2D, texCanon);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
 
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     gl.viewport(0, 0, canvas.width, canvas.height);
