@@ -22,3 +22,12 @@ body {
     background: #000;
 }
 
+body.auto-hide-ui #controlsBar {
+    opacity: 0;
+    transition: opacity 0.15s ease;
+}
+
+body.auto-hide-ui:hover #controlsBar {
+    opacity: 1;
+}
+

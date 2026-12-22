@@ -1057,6 +1057,16 @@ function drawMaskedVideo() {
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 }
 
+// Resolve a preferred camera deviceId by case-insensitive label substring (e.g. "C920").
+async function findCameraByName(nameQuery) {
+    if (!nameQuery) return null;
+    const needle = nameQuery.trim().toLowerCase();
+    if (!needle) return null;
+    const cameras = await getCameras();
+    const match = cameras.find(c => (c.label || '').toLowerCase().includes(needle));
+    return match ? match.deviceId : null;
+}
+
 // Initialize everything — canvas stays opaque black until models load and
 // tracking locks.
 async function init() {
@@ -1064,6 +1074,21 @@ async function init() {
     canvas.height = 480;
     clearOpaqueBlack();
     setSafetyStatus('Loading models…', '#f5c542');
+
+    // Apply optional CLI startup flags passed via query params (e.g. --show-bg, --camera C920)
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('showBg') === '1') {
+        if (showBgToggle) showBgToggle.checked = true;
+        if (faceOnlyToggle) faceOnlyToggle.checked = false;
+    }
+    if (params.get('scramble') === '1' && scrambleToggle) {
+        scrambleToggle.checked = true;
+    }
+    if (params.get('autoHideUi') === '1') {
+        document.body.classList.add('auto-hide-ui');
+    }
+    const preferredCameraQuery = params.get('camera') || '';
+
     setupControlsAndLifecycle();
 
     try {
@@ -1076,7 +1101,15 @@ async function init() {
         if (!visionModelsReady) {
             throw new Error('Required safety models unavailable');
         }
-        await startCamera();
+        const initialDeviceId = await findCameraByName(preferredCameraQuery);
+        await startCamera(initialDeviceId);
+        // If labels were hidden before initial permission grant, re-check once now that labels are unlocked.
+        if (preferredCameraQuery && !initialDeviceId) {
+            const matchedAfterGrant = await findCameraByName(preferredCameraQuery);
+            if (matchedAfterGrant && matchedAfterGrant !== preferredDeviceId) {
+                await startCamera(matchedAfterGrant);
+            }
+        }
     } catch {
         visionModelsReady = false;
         failClosed('model_load_failed');

@@ -192,6 +192,7 @@ function createWindow() {
         width: 640,
         height: 480,
         alwaysOnTop: false,
+        title: 'mosaic-facefilter',
         icon: path.join(APP_ROOT, 'assets/icon.png'),
         webPreferences: {
             preload: path.join(__dirname, 'preload.js'),
@@ -201,7 +202,16 @@ function createWindow() {
             backgroundThrottling: false,
         },
     });
-    win.loadURL(`${APP_ORIGIN}/src/renderer/index.html`);
+    const params = new URLSearchParams();
+    if (process.argv.includes('--show-bg')) params.set('showBg', '1');
+    if (process.argv.includes('--scramble')) params.set('scramble', '1');
+    if (process.argv.includes('--auto-hide-ui')) params.set('autoHideUi', '1');
+    const camIdx = process.argv.indexOf('--camera');
+    if (camIdx !== -1 && process.argv[camIdx + 1]) {
+        params.set('camera', process.argv[camIdx + 1]);
+    }
+    const qs = params.toString();
+    win.loadURL(`${APP_ORIGIN}/src/renderer/index.html${qs ? `?${qs}` : ''}`);
 }
 
 // ---------------- CLI mode ----------------
