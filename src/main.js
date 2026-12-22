@@ -1,7 +1,53 @@
-const { app, BrowserWindow, ipcMain } = require('electron');
+const { app, BrowserWindow, ipcMain, protocol, session } = require('electron');
 const path = require('path');
 const { spawn, spawnSync } = require('child_process');
 const fs = require('fs');
+const { Readable } = require('stream');
+
+const APP_ROOT = path.resolve(__dirname, '..');
+const APP_SCHEME = 'mosaic-app';
+const APP_ORIGIN = `${APP_SCHEME}://app`;
+
+// Strict CSP: renderer can ONLY load local app/vendored assets and WASM — zero remote CDN access.
+const RENDERER_CSP = [
+    "default-src 'self' mosaic-app:",
+    "script-src 'self' 'wasm-unsafe-eval' mosaic-app: blob:",
+    "connect-src 'self' mosaic-app: blob:",
+    "media-src 'self' mosaic-app: blob:",
+    "img-src 'self' mosaic-app: data: blob:",
+    "style-src 'self' 'unsafe-inline' mosaic-app:",
+    "worker-src 'self' mosaic-app: blob:",
+].join('; ');
+
+const MIME_TYPES = {
+    '.html': 'text/html; charset=utf-8',
+    '.js': 'text/javascript; charset=utf-8',
+    '.mjs': 'text/javascript; charset=utf-8',
+    '.css': 'text/css; charset=utf-8',
+    '.json': 'application/json; charset=utf-8',
+    '.wasm': 'application/wasm',
+    '.task': 'application/octet-stream',
+    '.tflite': 'application/octet-stream',
+    '.png': 'image/png',
+    '.mp4': 'video/mp4',
+    '.mov': 'video/quicktime',
+    '.webm': 'video/webm',
+    '.mkv': 'video/x-matroska',
+};
+
+// Must be called before app.whenReady()
+protocol.registerSchemesAsPrivileged([
+    {
+        scheme: APP_SCHEME,
+        privileges: {
+            standard: true,
+            secure: true,
+            supportFetchAPI: true,
+            stream: true,
+            corsEnabled: true,
+        },
+    },
+]);
 
 // Detect CLI mode: electron . --cli <input> <output> [--extend <prompt> --extend-duration <n>]
 const cliIdx = process.argv.indexOf('--cli');
@@ -15,26 +61,152 @@ const cliExtendDuration = extendDurIdx !== -1 ? parseFloat(process.argv[extendDu
 const extendCtxIdx = process.argv.indexOf('--extend-context');
 const cliExtendContext = extendCtxIdx !== -1 ? parseFloat(process.argv[extendCtxIdx + 1]) : null;
 
+function resolveContained(rootDir, relPath) {
+    const clean = path.normalize(relPath).replace(/^([/\\])+/, '');
+    const full = path.resolve(rootDir, clean);
+    const rootWithSep = rootDir.endsWith(path.sep) ? rootDir : rootDir + path.sep;
+    if (full !== rootDir && !full.startsWith(rootWithSep)) {
+        return null;
+    }
+    return full;
+}
+
+function serveFileWithRanges(filePath, request) {
+    let stat;
+    try {
+        stat = fs.statSync(filePath);
+        if (!stat.isFile()) return new Response('Not found', { status: 404 });
+    } catch {
+        return new Response('Not found', { status: 404 });
+    }
+
+    const ext = path.extname(filePath).toLowerCase();
+    const contentType = MIME_TYPES[ext] || 'application/octet-stream';
+    const baseHeaders = {
+        'Content-Type': contentType,
+        'Accept-Ranges': 'bytes',
+        'X-Content-Type-Options': 'nosniff',
+    };
+    if (ext === '.html') {
+        baseHeaders['Content-Security-Policy'] = RENDERER_CSP;
+    }
+
+    const rangeHeader = request.headers.get('range');
+    if (rangeHeader) {
+        const m = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader.trim());
+        if (!m) return new Response('Invalid range', { status: 416 });
+        const total = stat.size;
+        let start = m[1] ? parseInt(m[1], 10) : 0;
+        let end = m[2] ? parseInt(m[2], 10) : total - 1;
+        if (!m[1] && m[2]) {
+            // Suffix range: bytes=-N
+            start = Math.max(0, total - parseInt(m[2], 10));
+            end = total - 1;
+        }
+        if (start >= total || end >= total || start > end) {
+            return new Response('Range not satisfiable', {
+                status: 416,
+                headers: { 'Content-Range': `bytes */${total}` },
+            });
+        }
+        const stream = fs.createReadStream(filePath, { start, end });
+        stream.on('error', () => {});
+        return new Response(Readable.toWeb(stream), {
+            status: 206,
+            headers: {
+                ...baseHeaders,
+                'Content-Range': `bytes ${start}-${end}/${total}`,
+                'Content-Length': String(end - start + 1),
+            },
+        });
+    }
+
+    if (stat.size <= 16 * 1024 * 1024) {
+        return new Response(fs.readFileSync(filePath), {
+            status: 200,
+            headers: {
+                ...baseHeaders,
+                'Content-Length': String(stat.size),
+            },
+        });
+    }
+
+    const stream = fs.createReadStream(filePath);
+    stream.on('error', () => {});
+    return new Response(Readable.toWeb(stream), {
+        status: 200,
+        headers: {
+            ...baseHeaders,
+            'Content-Length': String(stat.size),
+        },
+    });
+}
+
+function installLocalProtocolAndBlocker() {
+    const rendererRoot = path.join(APP_ROOT, 'src', 'renderer');
+    const modelsRoot = path.join(APP_ROOT, 'assets', 'models');
+    const mediapipeRoot = path.join(APP_ROOT, 'node_modules', '@mediapipe', 'tasks-vision');
+
+    protocol.handle(APP_SCHEME, (request) => {
+        const url = new URL(request.url);
+        if (url.hostname !== 'app') {
+            return new Response('Forbidden', { status: 403 });
+        }
+        const pathname = decodeURIComponent(url.pathname);
+
+        if (pathname === '/cli-input') {
+            if (!cliMode || !cliInput) {
+                return new Response('Not found', { status: 404 });
+            }
+            return serveFileWithRanges(path.resolve(cliInput), request);
+        }
+
+        let target = null;
+        if (pathname.startsWith('/src/renderer/')) {
+            target = resolveContained(rendererRoot, pathname.slice('/src/renderer/'.length));
+        } else if (pathname.startsWith('/assets/models/')) {
+            target = resolveContained(modelsRoot, pathname.slice('/assets/models/'.length));
+        } else if (pathname.startsWith('/vendor/mediapipe/')) {
+            target = resolveContained(mediapipeRoot, pathname.slice('/vendor/mediapipe/'.length));
+        }
+
+        if (!target) {
+            return new Response('Forbidden', { status: 403 });
+        }
+        return serveFileWithRanges(target, request);
+    });
+
+    // Hard-block any external network request originating from the renderer process.
+    session.defaultSession.webRequest.onBeforeRequest((details, callback) => {
+        if (details.url.startsWith(`${APP_ORIGIN}/`) || details.url.startsWith('blob:') || details.url.startsWith('data:') || details.url.startsWith('devtools://')) {
+            callback({ cancel: false });
+        } else {
+            process.stderr.write(`mosaic: blocked external renderer request: ${details.url}\n`);
+            callback({ cancel: true });
+        }
+    });
+}
+
 function createWindow() {
     const win = new BrowserWindow({
         width: 640,
         height: 480,
         alwaysOnTop: false,
-        icon: path.join(__dirname, '../assets/icon.png'),
+        icon: path.join(APP_ROOT, 'assets/icon.png'),
         webPreferences: {
             preload: path.join(__dirname, 'preload.js'),
             contextIsolation: true,
             nodeIntegration: false,
-            backgroundThrottling: false
-        }
+            webSecurity: true,
+            backgroundThrottling: false,
+        },
     });
-    win.loadFile('src/renderer/index.html');
+    win.loadURL(`${APP_ORIGIN}/src/renderer/index.html`);
 }
 
 // ---------------- CLI mode ----------------
 
 function resolveBinary(pkg) {
-    // ffmpeg-static and ffprobe-static both expose string default export (path).
     const mod = require(pkg);
     return typeof mod === 'string' ? mod : mod.path;
 }
@@ -47,7 +219,7 @@ function probe(input) {
         '-show_streams',
         '-show_format',
         '-of', 'json',
-        input
+        input,
     ];
     const out = spawnSync(ffprobe, args, { encoding: 'utf8' });
     if (out.status !== 0) throw new Error(`ffprobe failed: ${out.stderr}`);
@@ -61,9 +233,6 @@ function probe(input) {
         ? parseInt(v.nb_frames, 10)
         : Math.round(duration * fps);
 
-    // Detect rotation — iPhone-recorded clips store landscape dims with a
-    // -90° display-matrix for portrait. HTML5 <video> and WebGL both honor
-    // the rotation, so the canvas must match display dims, not storage dims.
     let rotation = 0;
     if (v.side_data_list) {
         const sd = v.side_data_list.find(x => typeof x.rotation === 'number');
@@ -77,13 +246,12 @@ function probe(input) {
         [width, height] = [height, width];
     }
 
-    // Detect audio presence with a separate quick probe
     const aProbe = spawnSync(ffprobe, [
         '-v', 'error',
         '-select_streams', 'a',
         '-show_entries', 'stream=codec_type',
         '-of', 'csv=p=0',
-        input
+        input,
     ], { encoding: 'utf8' });
     const hasAudio = !!(aProbe.stdout && aProbe.stdout.trim());
 
@@ -96,7 +264,6 @@ function startEncoder(meta, input, output) {
         '-y',
         '-hide_banner',
         '-loglevel', 'error',
-        // input 0: raw RGBA frames from stdin
         '-f', 'rawvideo',
         '-pixel_format', 'rgba',
         '-video_size', `${meta.width}x${meta.height}`,
@@ -119,8 +286,7 @@ function startEncoder(meta, input, output) {
     if (meta.hasAudio) args.push('-c:a', 'copy');
     args.push(output);
 
-    const proc = spawn(ffmpeg, args, { stdio: ['pipe', 'inherit', 'inherit'] });
-    return proc;
+    return spawn(ffmpeg, args, { stdio: ['pipe', 'inherit', 'inherit'] });
 }
 
 function runCli() {
@@ -151,7 +317,8 @@ function runCli() {
         process.stderr.write(`mosaic: ffmpeg error: ${e.message}\n`);
     });
 
-    // Hidden window
+    // Hidden window with webSecurity enabled — input video is served exclusively
+    // via mosaic-app://app/cli-input with byte-range support.
     const win = new BrowserWindow({
         width: meta.width,
         height: meta.height,
@@ -161,10 +328,9 @@ function runCli() {
             contextIsolation: true,
             nodeIntegration: false,
             offscreen: false,
-            webSecurity: false
-        }
+            webSecurity: true,
+        },
     });
-    // Enforce internal canvas size regardless of DPI scaling
     win.setContentSize(meta.width, meta.height);
 
     win.webContents.on('render-process-gone', (_e, details) => {
@@ -178,11 +344,11 @@ function runCli() {
 
     ipcMain.on('mosaic:ready', () => {
         win.webContents.send('mosaic:start', {
-            inputPath: cliInput,
+            inputUrl: `${APP_ORIGIN}/cli-input`,
             width: meta.width,
             height: meta.height,
             fps: meta.fps,
-            totalFrames: meta.totalFrames
+            totalFrames: meta.totalFrames,
         });
     });
 
@@ -194,7 +360,6 @@ function runCli() {
             await new Promise((resolve) => encoder.stdin.once('drain', resolve));
         }
         framesReceived++;
-        // totalFrames from ffprobe is a hint; actual may differ for VFR sources
         const denom = Math.max(meta.totalFrames, framesReceived);
         const pct = Math.floor((framesReceived / denom) * 100);
         if (pct !== lastProgress) {
@@ -232,7 +397,7 @@ function runCli() {
         });
     });
 
-    win.loadFile('src/renderer/processor.html');
+    win.loadURL(`${APP_ORIGIN}/src/renderer/processor.html`);
 }
 
 // ---------------- Extend via fal.ai ----------------
@@ -249,8 +414,6 @@ async function runExtend(videoPath, prompt, duration, context) {
     blob.name = path.basename(videoPath);
     const videoUrl = await fal.storage.upload(blob);
 
-    // Clamp context so we don't request more context than the source has.
-    // Source duration is in seconds; fal requires min 1s, max 20s.
     const srcDur = probeDurationOf(videoPath);
     const input = { video_url: videoUrl, prompt, duration, mode: 'end' };
     if (context != null && !Number.isNaN(context)) {
@@ -274,10 +437,10 @@ async function runExtend(videoPath, prompt, duration, context) {
                         if (l.message) process.stdout.write(`  [fal] ${l.message}\n`);
                     });
                 }
-            }
+            },
         });
     } catch (e) {
-        const detail = e && (e.body || e.response || e.message) || String(e);
+        const detail = (e && (e.body || e.response || e.message)) || String(e);
         throw new Error(typeof detail === 'string' ? detail : JSON.stringify(detail));
     }
 
@@ -290,9 +453,6 @@ async function runExtend(videoPath, prompt, duration, context) {
     const extTmp = path.join(require('os').tmpdir(), `mosaic-fal-${Date.now()}.mp4`);
     fs.writeFileSync(extTmp, extBuf);
 
-    // fal returns h264 yuv444p High-4:4:4-Predictive which QuickTime and many
-    // consumer players refuse. Transcode to the broadly-compatible
-    // h264/yuv420p main-profile combo so the output plays everywhere.
     process.stdout.write(`mosaic: normalizing to yuv420p...\n`);
     await transcodeForCompat(extTmp, videoPath);
     try { fs.unlinkSync(extTmp); } catch {}
@@ -312,7 +472,7 @@ function transcodeForCompat(input, output) {
             '-crf', '18',
             '-c:a', 'aac', '-b:a', '192k',
             '-movflags', '+faststart',
-            output
+            output,
         ];
         const proc = spawn(ffmpeg, args, { stdio: ['ignore', 'inherit', 'inherit'] });
         proc.on('close', (code) => code === 0 ? resolve() : reject(new Error(`transcode ffmpeg exit ${code}`)));
@@ -326,7 +486,7 @@ function probeDurationOf(file) {
         '-v', 'error',
         '-show_entries', 'format=duration',
         '-of', 'default=nw=1:nk=1',
-        file
+        file,
     ], { encoding: 'utf8' });
     return parseFloat((out.stdout || '0').trim()) || 0;
 }
@@ -334,12 +494,17 @@ function probeDurationOf(file) {
 // ---------------- Lifecycle ----------------
 
 if (cliMode) {
-    // Speed / determinism: single process, no menubar noise
     app.commandLine.appendSwitch('disable-gpu-vsync');
-    app.whenReady().then(runCli);
+    app.whenReady().then(() => {
+        installLocalProtocolAndBlocker();
+        runCli();
+    });
     app.on('window-all-closed', () => { /* managed explicitly via app.exit */ });
 } else {
-    app.whenReady().then(createWindow);
+    app.whenReady().then(() => {
+        installLocalProtocolAndBlocker();
+        createWindow();
+    });
     app.on('window-all-closed', () => {
         if (process.platform !== 'darwin') app.quit();
     });

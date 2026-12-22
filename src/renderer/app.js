@@ -1,12 +1,27 @@
-// Import MediaPipe Tasks Vision (NEW API)
-import vision from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.3";
+// Bundled local MediaPipe Tasks Vision runtime (zero remote CDN requests).
+import {
+    FaceLandmarker,
+    FaceDetector,
+    ImageSegmenter,
+    FilesetResolver,
+} from "/vendor/mediapipe/vision_bundle.mjs";
 import {
     createSafetyGate,
     evaluateBackgroundFrame,
     validateLandmarkFace,
 } from "./safety.js";
-
-const { FaceLandmarker, FaceDetector, ImageSegmenter, FilesetResolver } = vision;
+import {
+    vertexShaderPassA,
+    fragmentShaderPassA,
+    fragmentShaderTileDownsample,
+    fragmentShaderOpaqueBlit,
+    vertexShaderPassB,
+    fragmentShaderPassB,
+    vertexShaderBlit,
+    fragmentShaderBlit,
+    fragmentShaderMasked,
+    fragmentShaderScramble,
+} from "./shaders.js";
 
 const video = document.getElementById('webcam');
 const canvas = document.getElementById('output');
@@ -140,7 +155,7 @@ let preferredDeviceId = null;
 const safetyGate = createSafetyGate();
 
 // WebGL resources
-let programPassA, programPassB, programBlit, programMasked, programScramble;
+let programPassA, programPassB, programBlit, programDownsample, programOpaqueBlit, programMasked, programScramble;
 let fboCanon, texCanon, fboSmall, texSmall, fboScramble, texScramble;
 let cameraTexture, maskTexture;
 let quadVBO = null;
@@ -244,15 +259,15 @@ function hasLiveVideoTrack() {
     return tracks.length > 0 && tracks[0].readyState === 'live' && !tracks[0].muted;
 }
 
-// Initialize MediaPipe models (shared wasm fileset)
+// Initialize locally bundled MediaPipe models (shared local wasm fileset; zero CDN fetches)
 async function initVisionModels() {
     const filesetResolver = await FilesetResolver.forVisionTasks(
-        "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.3/wasm"
+        "/vendor/mediapipe/wasm"
     );
 
     faceLandmarker = await FaceLandmarker.createFromOptions(filesetResolver, {
         baseOptions: {
-            modelAssetPath: "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task",
+            modelAssetPath: "/assets/models/face_landmarker.task",
             delegate: "GPU"
         },
         runningMode: "VIDEO",
@@ -265,7 +280,7 @@ async function initVisionModels() {
     // Independent stateless face detector used to catch any face missed by
     // FaceLandmarker (e.g. second person entering frame, profile turns, or
     // tracker drift during occlusion).
-    const detectorModel = "https://storage.googleapis.com/mediapipe-models/face_detector/blaze_face_short_range/float16/1/blaze_face_short_range.tflite";
+    const detectorModel = "/assets/models/blaze_face_short_range.tflite";
     try {
         faceDetector = await FaceDetector.createFromOptions(filesetResolver, {
             baseOptions: {
@@ -291,7 +306,7 @@ async function initVisionModels() {
     try {
         imageSegmenter = await ImageSegmenter.createFromOptions(filesetResolver, {
             baseOptions: {
-                modelAssetPath: "https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_segmenter/float16/latest/selfie_segmenter.tflite",
+                modelAssetPath: "/assets/models/selfie_segmenter.tflite",
                 delegate: "GPU"
             },
             runningMode: "VIDEO",
@@ -329,10 +344,12 @@ function initWebGL() {
     programPassA = createProgram(vertexShaderPassA, fragmentShaderPassA);
     programPassB = createProgram(vertexShaderPassB, fragmentShaderPassB);
     programBlit = createProgram(vertexShaderBlit, fragmentShaderBlit);
+    programDownsample = createProgram(vertexShaderBlit, fragmentShaderTileDownsample);
+    programOpaqueBlit = createProgram(vertexShaderBlit, fragmentShaderOpaqueBlit);
     programMasked = createProgram(vertexShaderBlit, fragmentShaderMasked);
     programScramble = createProgram(vertexShaderBlit, fragmentShaderScramble);
 
-    if (!programPassA || !programPassB || !programBlit || !programMasked || !programScramble) {
+    if (!programPassA || !programPassB || !programBlit || !programDownsample || !programOpaqueBlit || !programMasked || !programScramble) {
         webglInitialized = false;
         clearOpaqueBlack();
         return false;
@@ -820,61 +837,90 @@ function drawScramblePass(srcTexture) {
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 }
 
-// Render the pixelated face effect (multi-pass pipeline)
+function drawTileDownsample(srcTexture) {
+    gl.useProgram(programDownsample);
+    gl.bindBuffer(gl.ARRAY_BUFFER, quadVBO);
+
+    const aPos = gl.getAttribLocation(programDownsample, 'aPos');
+    const aUV  = gl.getAttribLocation(programDownsample, 'aUV');
+    gl.enableVertexAttribArray(aPos);
+    gl.enableVertexAttribArray(aUV);
+    gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 16, 0);
+    gl.vertexAttribPointer(aUV,  2, gl.FLOAT, false, 16, 8);
+
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, srcTexture);
+    gl.uniform1i(gl.getUniformLocation(programDownsample, 'uTex'), 0);
+    gl.uniform2f(gl.getUniformLocation(programDownsample, 'uTileGrid'), TILES_U, TILES_V);
+
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+}
+
+// Render the pixelated face effect (multi-pass opaque pipeline — zero see-through tiles)
 function renderPixelatedFace(landmarks) {
     const scrambleOn = scrambleToggle && scrambleToggle.checked;
 
-    // PASS A: Unwrap camera to canonical UV space
+    // PASS A: Unwrap camera to canonical UV space (LINEAR for downsample averaging)
+    gl.bindTexture(gl.TEXTURE_2D, texCanon);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+
     gl.bindFramebuffer(gl.FRAMEBUFFER, fboCanon);
     gl.viewport(0, 0, CANON_SIZE, CANON_SIZE);
     gl.clearColor(0.0, 0.0, 0.0, 0.0);
     gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.disable(gl.BLEND);
 
     renderFaceMesh(programPassA, landmarks, TRI, cameraTexture, true);
 
-    // PIXELATION: Downsample canonical to tile grid size
+    // PIXELATION: 3x3 sub-tile downsample canonical UV -> tile grid (eliminates hollow edge tiles)
     gl.bindFramebuffer(gl.FRAMEBUFFER, fboSmall);
     gl.viewport(0, 0, TILES_U, TILES_V);
     gl.clearColor(0.0, 0.0, 0.0, 0.0);
     gl.clear(gl.COLOR_BUFFER_BIT);
-    drawFullscreenQuad(programBlit, texCanon, TILES_U, TILES_V);
+    drawTileDownsample(texCanon);
 
-    // Choose upsample source: scrambled tiles or plain tiles
+    // Choose upsample source: scrambled tiles (with empty-tile fallback) or plain tiles
     let upsampleTex = texSmall;
     if (scrambleOn) {
+        gl.bindTexture(gl.TEXTURE_2D, texSmall);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+
         gl.bindFramebuffer(gl.FRAMEBUFFER, fboScramble);
         gl.viewport(0, 0, TILES_U, TILES_V);
-        gl.clearColor(0.0, 0.0, 0.0, 0.0);
+        gl.clearColor(0.0, 0.0, 0.0, 1.0);
         gl.clear(gl.COLOR_BUFFER_BIT);
         drawScramblePass(texSmall);
         upsampleTex = texScramble;
     }
 
-    // PIXELATION: Upsample with NEAREST for chunky pixels
+    // PIXELATION: Upsample with NEAREST + solid opaque fallback for every tile
     gl.bindTexture(gl.TEXTURE_2D, upsampleTex);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
 
     gl.bindFramebuffer(gl.FRAMEBUFFER, fboCanon);
     gl.viewport(0, 0, CANON_SIZE, CANON_SIZE);
-    gl.clearColor(0.0, 0.0, 0.0, 0.0);
+    gl.clearColor(0.08, 0.08, 0.08, 1.0);
     gl.clear(gl.COLOR_BUFFER_BIT);
-    drawFullscreenQuad(programBlit, upsampleTex, CANON_SIZE, CANON_SIZE);
+    drawFullscreenQuad(programOpaqueBlit, upsampleTex, CANON_SIZE, CANON_SIZE);
 
-    // PASS B: Rewrap canonical UV to screen space
+    // PASS B: Rewrap canonical UV to screen space — strictly opaque (no alpha blending!)
+    gl.bindTexture(gl.TEXTURE_2D, texCanon);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     gl.viewport(0, 0, canvas.width, canvas.height);
 
     gl.enable(gl.DEPTH_TEST);
     gl.depthFunc(gl.LEQUAL);
     gl.clear(gl.DEPTH_BUFFER_BIT);
-
-    gl.enable(gl.BLEND);
-    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    gl.disable(gl.BLEND);
 
     renderFaceMesh(programPassB, landmarks, TRI, texCanon, false);
 
-    gl.disable(gl.BLEND);
     gl.disable(gl.DEPTH_TEST);
 }
 
@@ -1010,128 +1056,6 @@ function drawMaskedVideo() {
 
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 }
-
-// PASS A: Unwrap camera to canonical UV
-const vertexShaderPassA = `
-attribute vec2 aCanonUV;
-attribute vec3 aScreenPos;
-uniform vec2 uCanvasSize;
-varying vec2 vScreenUV;
-
-void main() {
-    vec2 posNDC = aCanonUV * 2.0 - 1.0;
-    gl_Position = vec4(posNDC, 0.0, 1.0);
-    vScreenUV = aScreenPos.xy / uCanvasSize;
-}
-`;
-
-const fragmentShaderPassA = `
-precision mediump float;
-uniform sampler2D uCameraTex;
-varying vec2 vScreenUV;
-
-void main() {
-    gl_FragColor = texture2D(uCameraTex, vec2(vScreenUV.x, 1.0 - vScreenUV.y));
-}
-`;
-
-// PASS B: Rewrap canonical UV to screen
-const vertexShaderPassB = `
-attribute vec3 aScreenPos;
-attribute vec2 aCanonUV;
-uniform vec2 uCanvasSize;
-varying vec2 vCanonUV;
-
-void main() {
-    vec2 posNDC_xy = (aScreenPos.xy / uCanvasSize) * 2.0 - 1.0;
-    posNDC_xy.y = -posNDC_xy.y;
-    gl_Position = vec4(posNDC_xy, aScreenPos.z, 1.0);
-    vCanonUV = aCanonUV;
-}
-`;
-
-const fragmentShaderPassB = `
-precision mediump float;
-uniform sampler2D uPixelCanonTex;
-varying vec2 vCanonUV;
-
-void main() {
-    gl_FragColor = texture2D(uPixelCanonTex, vCanonUV);
-}
-`;
-
-// Blit shader (for fullscreen texture copy)
-const vertexShaderBlit = `
-attribute vec2 aPos;
-attribute vec2 aUV;
-varying vec2 vUV;
-
-void main() {
-    gl_Position = vec4(aPos, 0.0, 1.0);
-    vUV = aUV;
-}
-`;
-
-const fragmentShaderBlit = `
-precision mediump float;
-uniform sampler2D uTex;
-varying vec2 vUV;
-
-void main() {
-    gl_FragColor = texture2D(uTex, vUV);
-}
-`;
-
-// Masked blit - applies alpha from segmentation mask
-const fragmentShaderMasked = `
-precision mediump float;
-uniform sampler2D uTex;
-uniform sampler2D uMask;
-varying vec2 vUV;
-
-void main() {
-    vec2 uv = vec2(vUV.x, vUV.y);
-    vec4 color = texture2D(uTex, uv);
-    vec4 mask = texture2D(uMask, uv);
-    gl_FragColor = vec4(color.rgb, color.a * mask.a);
-}
-`;
-
-// Anti-reconstruction: tile scramble + color remap shader
-const fragmentShaderScramble = `
-precision mediump float;
-uniform sampler2D uTex;
-uniform vec2  uTileGrid;
-uniform vec4  uScrambleKey;
-uniform float uBoundaryMask;
-varying vec2 vUV;
-
-float hash(vec2 p, float seed) {
-    return fract(sin(dot(p + seed, vec2(127.1, 311.7))) * 43758.5453);
-}
-
-void main() {
-    vec2 tileCoord = floor(vUV * uTileGrid);
-
-    float h = hash(tileCoord, uScrambleKey.x);
-    vec2 offset = vec2(
-        floor(h * 3.0) - 1.0,
-        floor(fract(h * 7.0) * 3.0) - 1.0
-    );
-    vec2 srcTile = clamp(tileCoord + offset, vec2(0.0), uTileGrid - 1.0);
-    vec2 srcUV   = (srcTile + 0.5) / uTileGrid;
-
-    vec4 color = texture2D(uTex, srcUV);
-
-    float hShift = hash(tileCoord, uScrambleKey.y) * 0.3 - 0.15;
-    float bShift = hash(tileCoord, uScrambleKey.z) * 0.2 - 0.1;
-    color.r = clamp(color.r + hShift + bShift, 0.0, 1.0);
-    color.g = clamp(color.g - abs(hShift) * 0.5, 0.0, 1.0);
-    color.b = clamp(color.b - hShift + bShift, 0.0, 1.0);
-
-    gl_FragColor = mix(color, vec4(0.0, 0.0, 0.0, 1.0), uBoundaryMask);
-}
-`;
 
 // Initialize everything — canvas stays opaque black until models load and
 // tracking locks.

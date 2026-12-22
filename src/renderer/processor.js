@@ -1,8 +1,20 @@
-// Offline CLI processor: frame-by-frame face-mosaic of a video file.
-// Reuses the same shader pipeline as app.js (minus camera/segmentation/scramble).
+// Offline CLI processor: frame-by-frame opaque face-mosaic of a video file.
+// Uses locally bundled MediaPipe runtime/models (zero CDN) and shared opaque shaders.
 
-import vision from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.3";
-const { FaceLandmarker, FilesetResolver } = vision;
+import {
+    FaceLandmarker,
+    FilesetResolver,
+} from "/vendor/mediapipe/vision_bundle.mjs";
+import {
+    vertexShaderPassA,
+    fragmentShaderPassA,
+    fragmentShaderTileDownsample,
+    fragmentShaderOpaqueBlit,
+    vertexShaderPassB,
+    fragmentShaderPassB,
+    vertexShaderBlit,
+    fragmentShaderBlit,
+} from "./shaders.js";
 
 const canvas = document.getElementById('output');
 const video  = document.getElementById('webcam');
@@ -13,51 +25,6 @@ const CANON_SIZE = 512;
 const TILES_U = 12;
 const TILES_V = 14;
 const FACE_SCALE_Y_DOWN = 1.1;
-
-// ---------------- Shaders (copied from app.js) ----------------
-const vertexShaderPassA = `
-attribute vec2 aCanonUV;
-attribute vec3 aScreenPos;
-uniform vec2 uCanvasSize;
-varying vec2 vScreenUV;
-void main() {
-    vec2 posNDC = aCanonUV * 2.0 - 1.0;
-    gl_Position = vec4(posNDC, 0.0, 1.0);
-    vScreenUV = aScreenPos.xy / uCanvasSize;
-}`;
-const fragmentShaderPassA = `
-precision mediump float;
-uniform sampler2D uCameraTex;
-varying vec2 vScreenUV;
-void main() {
-    gl_FragColor = texture2D(uCameraTex, vec2(vScreenUV.x, 1.0 - vScreenUV.y));
-}`;
-const vertexShaderPassB = `
-attribute vec3 aScreenPos;
-attribute vec2 aCanonUV;
-uniform vec2 uCanvasSize;
-varying vec2 vCanonUV;
-void main() {
-    vec2 posNDC_xy = (aScreenPos.xy / uCanvasSize) * 2.0 - 1.0;
-    posNDC_xy.y = -posNDC_xy.y;
-    gl_Position = vec4(posNDC_xy, aScreenPos.z, 1.0);
-    vCanonUV = aCanonUV;
-}`;
-const fragmentShaderPassB = `
-precision mediump float;
-uniform sampler2D uPixelCanonTex;
-varying vec2 vCanonUV;
-void main() { gl_FragColor = texture2D(uPixelCanonTex, vCanonUV); }`;
-const vertexShaderBlit = `
-attribute vec2 aPos;
-attribute vec2 aUV;
-varying vec2 vUV;
-void main() { gl_Position = vec4(aPos, 0.0, 1.0); vUV = aUV; }`;
-const fragmentShaderBlit = `
-precision mediump float;
-uniform sampler2D uTex;
-varying vec2 vUV;
-void main() { gl_FragColor = texture2D(uTex, vUV); }`;
 
 // ---------------- GL helpers ----------------
 function compileShader(type, source) {
@@ -93,7 +60,7 @@ function createFramebuffer(w, h) {
     return { fbo, texture: tex };
 }
 
-let programPassA, programPassB, programBlit;
+let programPassA, programPassB, programBlit, programDownsample, programOpaqueBlit;
 let fboCanon, texCanon, fboSmall, texSmall;
 let cameraTexture, quadVBO;
 let canonicalUVs = null;
@@ -102,9 +69,11 @@ let faceLandmarker;
 
 function initWebGL() {
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
-    programPassA = createProgram(vertexShaderPassA, fragmentShaderPassA);
-    programPassB = createProgram(vertexShaderPassB, fragmentShaderPassB);
-    programBlit  = createProgram(vertexShaderBlit,  fragmentShaderBlit);
+    programPassA      = createProgram(vertexShaderPassA, fragmentShaderPassA);
+    programPassB      = createProgram(vertexShaderPassB, fragmentShaderPassB);
+    programBlit       = createProgram(vertexShaderBlit,  fragmentShaderBlit);
+    programDownsample = createProgram(vertexShaderBlit,  fragmentShaderTileDownsample);
+    programOpaqueBlit = createProgram(vertexShaderBlit,  fragmentShaderOpaqueBlit);
     ({ fbo: fboCanon, texture: texCanon } = createFramebuffer(CANON_SIZE, CANON_SIZE));
     ({ fbo: fboSmall, texture: texSmall } = createFramebuffer(TILES_U, TILES_V));
     quadVBO = gl.createBuffer();
@@ -132,6 +101,22 @@ function drawFullscreenQuad(program, texture) {
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, texture);
     gl.uniform1i(gl.getUniformLocation(program, 'uTex'), 0);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+}
+
+function drawTileDownsample(srcTexture) {
+    gl.useProgram(programDownsample);
+    gl.bindBuffer(gl.ARRAY_BUFFER, quadVBO);
+    const aPos = gl.getAttribLocation(programDownsample, 'aPos');
+    const aUV  = gl.getAttribLocation(programDownsample, 'aUV');
+    gl.enableVertexAttribArray(aPos);
+    gl.enableVertexAttribArray(aUV);
+    gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 16, 0);
+    gl.vertexAttribPointer(aUV,  2, gl.FLOAT, false, 16, 8);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, srcTexture);
+    gl.uniform1i(gl.getUniformLocation(programDownsample, 'uTex'), 0);
+    gl.uniform2f(gl.getUniformLocation(programDownsample, 'uTileGrid'), TILES_U, TILES_V);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 }
 
@@ -181,37 +166,47 @@ function renderFaceMesh(program, landmarks, triIdx, texture, isPassA) {
 }
 
 function renderPixelatedFace(landmarks) {
-    // Pass A: unwrap to canonical
+    // Pass A: unwrap to canonical (LINEAR for downsample)
+    gl.bindTexture(gl.TEXTURE_2D, texCanon);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+
     gl.bindFramebuffer(gl.FRAMEBUFFER, fboCanon);
     gl.viewport(0, 0, CANON_SIZE, CANON_SIZE);
+    gl.clearColor(0.0, 0.0, 0.0, 0.0);
     gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.disable(gl.BLEND);
     renderFaceMesh(programPassA, landmarks, TRI, cameraTexture, true);
 
-    // Downsample to tile grid
+    // 3x3 sub-tile downsample to tile grid
     gl.bindFramebuffer(gl.FRAMEBUFFER, fboSmall);
     gl.viewport(0, 0, TILES_U, TILES_V);
+    gl.clearColor(0.0, 0.0, 0.0, 0.0);
     gl.clear(gl.COLOR_BUFFER_BIT);
-    drawFullscreenQuad(programBlit, texCanon);
+    drawTileDownsample(texCanon);
 
-    // Upsample with NEAREST for chunky pixels
+    // Upsample with NEAREST + solid opaque fallback for every tile
     gl.bindTexture(gl.TEXTURE_2D, texSmall);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
     gl.bindFramebuffer(gl.FRAMEBUFFER, fboCanon);
     gl.viewport(0, 0, CANON_SIZE, CANON_SIZE);
+    gl.clearColor(0.08, 0.08, 0.08, 1.0);
     gl.clear(gl.COLOR_BUFFER_BIT);
-    drawFullscreenQuad(programBlit, texSmall);
+    drawFullscreenQuad(programOpaqueBlit, texSmall);
 
-    // Pass B: rewrap onto screen over video background
+    // Pass B: rewrap onto screen strictly opaque (no alpha blending!)
+    gl.bindTexture(gl.TEXTURE_2D, texCanon);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     gl.viewport(0, 0, canvas.width, canvas.height);
     gl.enable(gl.DEPTH_TEST);
     gl.depthFunc(gl.LEQUAL);
     gl.clear(gl.DEPTH_BUFFER_BIT);
-    gl.enable(gl.BLEND);
-    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
-    renderFaceMesh(programPassB, landmarks, TRI, texCanon, false);
     gl.disable(gl.BLEND);
+    renderFaceMesh(programPassB, landmarks, TRI, texCanon, false);
     gl.disable(gl.DEPTH_TEST);
 }
 
@@ -227,11 +222,11 @@ async function loadAssets() {
 
 async function createLandmarker() {
     const filesetResolver = await FilesetResolver.forVisionTasks(
-        "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.3/wasm"
+        "/vendor/mediapipe/wasm"
     );
     faceLandmarker = await FaceLandmarker.createFromOptions(filesetResolver, {
         baseOptions: {
-            modelAssetPath: `https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task`,
+            modelAssetPath: "/assets/models/face_landmarker.task",
             delegate: "GPU"
         },
         runningMode: "VIDEO",
@@ -241,8 +236,7 @@ async function createLandmarker() {
 
 // ---------------- Frame processing ----------------
 async function processFrame(frameIdx) {
-    // Monotonic ms timestamp for mediapipe
-    const tsMs = frameIdx * (1000 / 30); // arbitrary monotonic scale
+    const tsMs = frameIdx * (1000 / 30);
     const results = faceLandmarker.detectForVideo(video, tsMs);
 
     gl.bindTexture(gl.TEXTURE_2D, cameraTexture);
@@ -250,6 +244,7 @@ async function processFrame(frameIdx) {
 
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     gl.viewport(0, 0, canvas.width, canvas.height);
+    gl.clearColor(0.0, 0.0, 0.0, 1.0);
     gl.clear(gl.COLOR_BUFFER_BIT);
     drawFullscreenQuad(programBlit, cameraTexture);
 
@@ -259,15 +254,9 @@ async function processFrame(frameIdx) {
 
     const buf = new Uint8Array(canvas.width * canvas.height * 4);
     gl.readPixels(0, 0, canvas.width, canvas.height, gl.RGBA, gl.UNSIGNED_BYTE, buf);
-    // Await main-side backpressure before returning — lets ffmpeg encoder
-    // pace us so we don't pile frames in memory.
     await window.mosaicCli.sendFrame(buf);
 }
 
-// Frame acquisition: play → rVFC fires for the next presented frame → pause
-// the video → process → play again. Pausing between frames guarantees no
-// frames are skipped even when per-frame processing exceeds the video's
-// natural inter-frame interval (e.g. mediapipe + readPixels on 4K).
 function runPlaybackLoop() {
     return new Promise((resolve, reject) => {
         let frameIdx = 0;
@@ -294,7 +283,7 @@ function runPlaybackLoop() {
 
         const atEnd = () => ended || video.currentTime >= video.duration - 1e-3;
 
-        const onFrame = async (_now, metadata) => {
+        const onFrame = async (_now, _metadata) => {
             busy = true;
             video.pause();
             try {
@@ -319,7 +308,7 @@ function runPlaybackLoop() {
     });
 }
 
-async function run({ inputPath, width, height }) {
+async function run({ inputUrl, width, height }) {
     try {
         canvas.width = width;
         canvas.height = height;
@@ -327,7 +316,7 @@ async function run({ inputPath, width, height }) {
         await loadAssets();
         await createLandmarker();
 
-        video.src = 'file://' + inputPath;
+        video.src = inputUrl;
         await new Promise((resolve, reject) => {
             video.addEventListener('loadeddata', resolve, { once: true });
             video.addEventListener('error', () =>
