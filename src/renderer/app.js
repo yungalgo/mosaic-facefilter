@@ -6,8 +6,10 @@ import {
     FilesetResolver,
 } from "/vendor/mediapipe/vision_bundle.mjs";
 import {
+    computeHeadFallbackBox,
     createSafetyGate,
     evaluateBackgroundFrame,
+    normalizeDetectionBox,
     validateLandmarkFace,
 } from "./safety.js";
 import {
@@ -20,6 +22,7 @@ import {
     vertexShaderBlit,
     fragmentShaderBlit,
     fragmentShaderFullMosaic,
+    fragmentShaderRegionMosaic,
     fragmentShaderMasked,
     fragmentShaderScramble,
 } from "./shaders.js";
@@ -55,9 +58,14 @@ const FACE_SCALE_X = 1.0;
 const FACE_SCALE_Y_UP = 1.0;
 const FACE_SCALE_Y_DOWN = 1.1;
 
-// Full-frame fallback mosaic grid when Show BG loses face lock (e.g. deep side turn)
+// Full-frame fallback mosaic grid (startup / empty room / multi-person unmasked fallback)
 const FULL_MOSAIC_U = 16;
 const FULL_MOSAIC_V = 12;
+
+// Local head-region fallback mosaic grid (matches the chunky face-mosaic tile size on side turns)
+const HEAD_MOSAIC_U = 36;
+const HEAD_MOSAIC_V = 27;
+const HEAD_FALLBACK_MAX_AGE_MS = 20000;
 
 // Multi-face tracking & fail-closed safety thresholds
 const MAX_FACES = 5;
@@ -160,13 +168,16 @@ let preferredDeviceId = null;
 const safetyGate = createSafetyGate();
 
 // WebGL resources
-let programPassA, programPassB, programBlit, programDownsample, programOpaqueBlit, programFullMosaic, programMasked, programScramble;
+let programPassA, programPassB, programBlit, programDownsample, programOpaqueBlit, programFullMosaic, programRegionMosaic, programMasked, programScramble;
 let fboCanon, texCanon, fboSmall, texSmall, fboScramble, texScramble;
 let cameraTexture, maskTexture;
 let quadVBO = null;
 let canonicalUVs = null;
 let TRI = null;
 let smoothedFaces = [];
+let lastSafeFaceBox = null;
+let lastSafeFaceTs = 0;
+let smoothedFallbackBox = null;
 
 // Anti-reconstruction: per-vertex displacement state
 let displaceCurr = new Float32Array(468 * 3);
@@ -255,9 +266,39 @@ function formatBlockReason(reason) {
 
 function failClosed(reason) {
     smoothedFaces = [];
+    smoothedFallbackBox = null;
+    if (reason === 'camera_disconnected' || reason === 'camera_muted' || reason === 'mode_changed' || reason === 'starting_camera') {
+        lastSafeFaceBox = null;
+        lastSafeFaceTs = 0;
+    }
     safetyGate.reset(reason);
     clearSafeBlank(isShowBgMode());
     setSafetyStatus(formatBlockReason(reason), '#ff6b6b');
+}
+
+function smoothFallbackBox(box) {
+    if (!smoothedFallbackBox) {
+        smoothedFallbackBox = { ...box };
+        return smoothedFallbackBox;
+    }
+    const disp = Math.max(
+        Math.abs(box.minX - smoothedFallbackBox.minX),
+        Math.abs(box.maxX - smoothedFallbackBox.maxX),
+        Math.abs(box.minY - smoothedFallbackBox.minY),
+        Math.abs(box.maxY - smoothedFallbackBox.maxY)
+    );
+    // Expand immediately when head moves outward (never lag behind turning head),
+    // smoothly damp minor inward jitter so the head mosaic feels rock-solid.
+    const alphaGrow = 0.92;
+    const alphaShrink = disp < 0.01 ? 0.14 : 0.45;
+    const lerpSide = (prev, curr, isGrow) => prev + (curr - prev) * (isGrow ? alphaGrow : alphaShrink);
+    smoothedFallbackBox = {
+        minX: lerpSide(smoothedFallbackBox.minX, box.minX, box.minX < smoothedFallbackBox.minX),
+        minY: lerpSide(smoothedFallbackBox.minY, box.minY, box.minY < smoothedFallbackBox.minY),
+        maxX: lerpSide(smoothedFallbackBox.maxX, box.maxX, box.maxX > smoothedFallbackBox.maxX),
+        maxY: lerpSide(smoothedFallbackBox.maxY, box.maxY, box.maxY > smoothedFallbackBox.maxY),
+    };
+    return smoothedFallbackBox;
 }
 
 // Velocity-adaptive landmark smoother: freezes micro-jitter when sitting still so mosaic
@@ -396,10 +437,11 @@ function initWebGL() {
     programDownsample = createProgram(vertexShaderBlit, fragmentShaderTileDownsample);
     programOpaqueBlit = createProgram(vertexShaderBlit, fragmentShaderOpaqueBlit);
     programFullMosaic = createProgram(vertexShaderBlit, fragmentShaderFullMosaic);
+    programRegionMosaic = createProgram(vertexShaderBlit, fragmentShaderRegionMosaic);
     programMasked = createProgram(vertexShaderBlit, fragmentShaderMasked);
     programScramble = createProgram(vertexShaderBlit, fragmentShaderScramble);
 
-    if (!programPassA || !programPassB || !programBlit || !programDownsample || !programOpaqueBlit || !programFullMosaic || !programMasked || !programScramble) {
+    if (!programPassA || !programPassB || !programBlit || !programDownsample || !programOpaqueBlit || !programFullMosaic || !programRegionMosaic || !programMasked || !programScramble) {
         webglInitialized = false;
         clearOpaqueBlack();
         return false;
@@ -766,27 +808,85 @@ function predictWebcam(sessionId) {
                 frameWidth: video.videoWidth,
                 frameHeight: video.videoHeight,
                 requireDetector: true,
+                allowProfileLandmarks: true,
             });
             const verdict = safetyGate.update(frameCheck);
 
             if (!verdict.allowVideo) {
                 smoothedFaces = [];
                 if (showBgMode) {
-                    // Graceful 0-frame fail-closed fallback: pixelate the entire frame into
-                    // chunky 16x12 opaque mosaic blocks instead of flashing to dead black.
                     gl.bindTexture(gl.TEXTURE_2D, cameraTexture);
                     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, video);
-                    drawFullFrameMosaic();
+
+                    // Elegant side-turn fallback: if we recently locked onto a seated user
+                    // and ImageSegmenter tracks a single head silhouette (with no unmasked
+                    // second person), cover ONLY the head/profile region with opaque mosaic
+                    // while keeping the room background crisp — zero full-screen drop!
+                    const detList = (detectorResults && detectorResults.detections) || [];
+                    const normDets = detList
+                        .map((d) => normalizeDetectionBox(d, video.videoWidth, video.videoHeight))
+                        .filter(Boolean);
+                    const hasRecentFace = lastSafeFaceBox && (now - lastSafeFaceTs <= HEAD_FALLBACK_MAX_AGE_MS);
+                    let usedHeadMosaic = false;
+
+                    if (
+                        hasRecentFace &&
+                        imageSegmenter &&
+                        verdict.reason !== 'unmasked_face' &&
+                        normDets.length <= 1
+                    ) {
+                        const seg = imageSegmenter.segmentForVideo(video, detectTs);
+                        try {
+                            if (seg && seg.confidenceMasks && seg.confidenceMasks.length > 0) {
+                                const maskTex = seg.confidenceMasks[Math.min(1, seg.confidenceMasks.length - 1)];
+                                const headRes = computeHeadFallbackBox({
+                                    maskData: maskTex.getAsFloat32Array(),
+                                    maskWidth: maskTex.width,
+                                    maskHeight: maskTex.height,
+                                    lastFaceBox: lastSafeFaceBox,
+                                    detBoxes: normDets,
+                                });
+                                if (headRes.ok && headRes.box) {
+                                    const box = smoothFallbackBox(headRes.box);
+                                    clearOpaqueBlack();
+                                    drawFullscreenQuad(programBlit, cameraTexture, canvas.width, canvas.height);
+                                    drawRegionMosaic(box);
+                                    usedHeadMosaic = true;
+                                }
+                            }
+                        } finally {
+                            if (seg && typeof seg.close === 'function') seg.close();
+                        }
+                    }
+
+                    if (!usedHeadMosaic) {
+                        smoothedFallbackBox = null;
+                        drawFullFrameMosaic();
+                    }
+
+                    if (verdict.reason === 'locking') {
+                        setSafetyStatus(`Locking ${verdict.streak}/${verdict.required}…`, '#f5c542');
+                    } else {
+                        setSafetyStatus(usedHeadMosaic ? 'Protected (side profile)' : 'Full Mosaic Shield', '#6ee7b7');
+                    }
                 } else {
+                    smoothedFallbackBox = null;
                     clearSafeBlank(false);
-                }
-                if (verdict.reason === 'locking') {
-                    setSafetyStatus(`Locking ${verdict.streak}/${verdict.required}…`, '#f5c542');
-                } else {
-                    setSafetyStatus(showBgMode ? 'Full Mosaic Shield' : formatBlockReason(verdict.reason), '#f5c542');
+                    if (verdict.reason === 'locking') {
+                        setSafetyStatus(`Locking ${verdict.streak}/${verdict.required}…`, '#f5c542');
+                    } else {
+                        setSafetyStatus(formatBlockReason(verdict.reason), '#ff6b6b');
+                    }
                 }
                 return;
             }
+
+            // Record last verified face box for seamless side-profile head fallback.
+            if (verdict.boxes && verdict.boxes.length === 1) {
+                lastSafeFaceBox = verdict.boxes[0];
+                lastSafeFaceTs = now;
+            }
+            smoothedFallbackBox = null;
 
             // Frame is verified: upload camera frame and composite background + ALL faces.
             gl.bindTexture(gl.TEXTURE_2D, cameraTexture);
@@ -918,6 +1018,30 @@ function drawFullFrameMosaic() {
     gl.bindTexture(gl.TEXTURE_2D, cameraTexture);
     gl.uniform1i(gl.getUniformLocation(programFullMosaic, 'uTex'), 0);
     gl.uniform2f(gl.getUniformLocation(programFullMosaic, 'uGrid'), FULL_MOSAIC_U, FULL_MOSAIC_V);
+
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+}
+
+function drawRegionMosaic(box) {
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(0, 0, canvas.width, canvas.height);
+    gl.disable(gl.DEPTH_TEST);
+    gl.disable(gl.BLEND);
+    gl.useProgram(programRegionMosaic);
+    gl.bindBuffer(gl.ARRAY_BUFFER, quadVBO);
+
+    const aPos = gl.getAttribLocation(programRegionMosaic, 'aPos');
+    const aUV  = gl.getAttribLocation(programRegionMosaic, 'aUV');
+    gl.enableVertexAttribArray(aPos);
+    gl.enableVertexAttribArray(aUV);
+    gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 16, 0);
+    gl.vertexAttribPointer(aUV,  2, gl.FLOAT, false, 16, 8);
+
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, cameraTexture);
+    gl.uniform1i(gl.getUniformLocation(programRegionMosaic, 'uTex'), 0);
+    gl.uniform4f(gl.getUniformLocation(programRegionMosaic, 'uBox'), box.minX, box.minY, box.maxX, box.maxY);
+    gl.uniform2f(gl.getUniformLocation(programRegionMosaic, 'uGrid'), HEAD_MOSAIC_U, HEAD_MOSAIC_V);
 
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 }

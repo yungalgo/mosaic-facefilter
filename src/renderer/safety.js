@@ -174,36 +174,49 @@ export function evaluateBackgroundFrame({
     frameWidth,
     frameHeight,
     requireDetector = true,
+    allowProfileLandmarks = false,
 }) {
     if (!Array.isArray(rawLandmarks) || rawLandmarks.length === 0) {
-        return { safe: false, reason: 'no_face_landmarks', validFaces: [] };
+        return { safe: false, reason: 'no_face_landmarks', validFaces: [], validBoxes: [] };
     }
 
     const validFaces = [];
     for (const lm of rawLandmarks) {
         const validated = validateLandmarkFace(lm);
         if (!validated) {
-            return { safe: false, reason: 'invalid_landmarks', validFaces: [] };
+            return { safe: false, reason: 'invalid_landmarks', validFaces: [], validBoxes: [] };
         }
         validFaces.push(validated);
     }
 
     if (requireDetector) {
-        if (!Array.isArray(rawDetections) || rawDetections.length === 0) {
-            return { safe: false, reason: 'no_face_detection', validFaces: [] };
+        const hasDetections = Array.isArray(rawDetections) && rawDetections.length > 0;
+        if (!hasDetections) {
+            if (!allowProfileLandmarks) {
+                return { safe: false, reason: 'no_face_detection', validFaces: [], validBoxes: [] };
+            }
+            // Frontal short-range detector drops out at ~35-45 deg side turns while the 3D
+            // FaceLandmarker mesh still tracks cleanly up to ~70 deg profile. Keep tracking
+            // cleanly when FaceLandmarker returns a valid face mesh.
+            return {
+                safe: true,
+                reason: 'ok_profile',
+                validFaces: validFaces.map((f) => f.landmarks),
+                validBoxes: validFaces.map((f) => f.box),
+            };
         }
 
         const detBoxes = [];
         for (const det of rawDetections) {
             const box = normalizeDetectionBox(det, frameWidth, frameHeight);
             if (!box) {
-                return { safe: false, reason: 'invalid_detection', validFaces: [] };
+                return { safe: false, reason: 'invalid_detection', validFaces: [], validBoxes: [] };
             }
             detBoxes.push(box);
         }
 
         if (detBoxes.length > validFaces.length) {
-            return { safe: false, reason: 'unmasked_face', validFaces: [] };
+            return { safe: false, reason: 'unmasked_face', validFaces: [], validBoxes: [] };
         }
 
         // Greedy 1-to-1 matching sorted by highest overlap so a single mesh
@@ -228,7 +241,7 @@ export function evaluateBackgroundFrame({
         }
 
         if (matchedDet.size !== detBoxes.length) {
-            return { safe: false, reason: 'unmasked_face', validFaces: [] };
+            return { safe: false, reason: 'unmasked_face', validFaces: [], validBoxes: [] };
         }
     }
 
@@ -236,6 +249,169 @@ export function evaluateBackgroundFrame({
         safe: true,
         reason: 'ok',
         validFaces: validFaces.map((f) => f.landmarks),
+        validBoxes: validFaces.map((f) => f.box),
+    };
+}
+
+/**
+ * Locate the seated user's head region from the live person segmentation mask when
+ * FaceLandmarker drops on a deep side turn (70-90 deg profile) or hand occlusion.
+ * Returns a generously padded normalized [0..1] box covering hairline through chin/profile
+ * so the background can stay crisp instead of triggering a full-screen drop.
+ * Fails closed (`ok: false`) if the room is empty, a second head blob is detected, or the
+ * mask is degenerate.
+ */
+export function computeHeadFallbackBox({
+    maskData,
+    maskWidth,
+    maskHeight,
+    lastFaceBox = null,
+    detBoxes = [],
+    threshold = 0.45,
+}) {
+    if (
+        !maskData ||
+        !Number.isFinite(maskWidth) ||
+        !Number.isFinite(maskHeight) ||
+        maskWidth < 8 ||
+        maskHeight < 8 ||
+        maskData.length < maskWidth * maskHeight
+    ) {
+        return { ok: false, reason: 'invalid_mask', box: null };
+    }
+
+    // 1. Find top of person silhouette (require >= 2 pixels in row to ignore 1px speckle).
+    let topRow = -1;
+    for (let y = 0; y < maskHeight; y++) {
+        let count = 0;
+        const rowOff = y * maskWidth;
+        for (let x = 0; x < maskWidth; x++) {
+            if (maskData[rowOff + x] >= threshold) count++;
+        }
+        if (count >= 2) {
+            topRow = y;
+            break;
+        }
+    }
+    if (topRow === -1) {
+        return { ok: false, reason: 'no_person', box: null };
+    }
+
+    const segTopY = topRow / maskHeight;
+    const baseHeadH = lastFaceBox
+        ? Math.max(lastFaceBox.height * 1.45, 0.28)
+        : 0.36;
+    const headH = Math.min(baseHeadH, 0.62);
+    const bandBottomY = Math.min(1.0, segTopY + headH);
+    const bottomRow = Math.min(maskHeight - 1, Math.floor(bandBottomY * maskHeight));
+    // Measure pure head width in the upper 65% of the head band (strictly above shoulders).
+    const pureHeadEndRow = Math.min(
+        bottomRow,
+        topRow + Math.max(2, Math.floor((bottomRow - topRow) * 0.65))
+    );
+
+    const minGapPx = Math.max(3, Math.floor(maskWidth * 0.12));
+    const minBlobPx = Math.max(2, Math.floor(maskWidth * 0.04));
+    let multiBlobRows = 0;
+
+    let minCol = maskWidth;
+    let maxCol = -1;
+    for (let y = topRow; y <= bottomRow; y++) {
+        const rowOff = y * maskWidth;
+        // Detect separated horizontal blobs in the head band (second person entering).
+        const runs = [];
+        let runStart = -1;
+        for (let x = 0; x < maskWidth; x++) {
+            const on = maskData[rowOff + x] >= threshold;
+            if (on && runStart === -1) {
+                runStart = x;
+            } else if (!on && runStart !== -1) {
+                runs.push([runStart, x - 1]);
+                runStart = -1;
+            }
+        }
+        if (runStart !== -1) runs.push([runStart, maskWidth - 1]);
+
+        // Merge tiny holes (< minGapPx) and count distinct head-sized blobs.
+        const merged = [];
+        for (const r of runs) {
+            if (merged.length > 0 && r[0] - merged[merged.length - 1][1] < minGapPx) {
+                merged[merged.length - 1][1] = r[1];
+            } else {
+                merged.push([r[0], r[1]]);
+            }
+        }
+        const sigBlobs = merged.filter(([a, b]) => b - a + 1 >= minBlobPx);
+        if (sigBlobs.length >= 2) {
+            multiBlobRows++;
+        }
+
+        if (y <= pureHeadEndRow && sigBlobs.length === 1) {
+            minCol = Math.min(minCol, sigBlobs[0][0]);
+            maxCol = Math.max(maxCol, sigBlobs[0][1]);
+        }
+    }
+
+    // If multiple distinct head-sized blobs appear across >= 3 rows, fail safe to full mosaic.
+    if (multiBlobRows >= 3) {
+        return { ok: false, reason: 'multiple_heads', box: null };
+    }
+    if (maxCol < minCol) {
+        return { ok: false, reason: 'head_box_invalid', box: null };
+    }
+
+    let minX = minCol / maskWidth;
+    let maxX = (maxCol + 1) / maskWidth;
+    let minY = segTopY;
+    let maxY = bandBottomY;
+
+    // Ensure at least lastFaceBox's width (for profile nose/chin safety).
+    const rawW = maxX - minX;
+    if (lastFaceBox && rawW < lastFaceBox.width * 0.85) {
+        const cx = (minX + maxX) * 0.5;
+        const half = lastFaceBox.width * 0.5;
+        minX = cx - half;
+        maxX = cx + half;
+    }
+
+    // Generous padding around hairline, nose profile, ears, and jaw.
+    const w = maxX - minX;
+    const h = maxY - minY;
+    const padX = Math.max(w * 0.18, 0.035);
+    const padTop = Math.max(h * 0.06, 0.015);
+    const padBot = Math.max(h * 0.08, 0.02);
+
+    minX = Math.max(0, minX - padX);
+    maxX = Math.min(1, maxX + padX);
+    minY = Math.max(0, minY - padTop);
+    maxY = Math.min(1, maxY + padBot);
+
+    // Union with any valid FaceDetector box if present (e.g. partial profile detection).
+    if (Array.isArray(detBoxes) && detBoxes.length > 0) {
+        if (detBoxes.length > 1) {
+            return { ok: false, reason: 'multiple_heads', box: null };
+        }
+        const d = detBoxes[0];
+        if (d) {
+            const dpx = d.width * 0.2;
+            const dpy = d.height * 0.2;
+            minX = Math.max(0, Math.min(minX, d.minX - dpx));
+            maxX = Math.min(1, Math.max(maxX, d.maxX + dpx));
+            minY = Math.max(0, Math.min(minY, d.minY - dpy));
+            maxY = Math.min(1, Math.max(maxY, d.maxY + dpy));
+        }
+    }
+
+    const finalW = maxX - minX;
+    const finalH = maxY - minY;
+    if (finalW < 0.08 || finalW > 0.78 || finalH < 0.12 || finalH > 0.78) {
+        return { ok: false, reason: 'head_box_invalid', box: null };
+    }
+
+    return {
+        ok: true,
+        reason: 'head_mosaic',
+        box: { minX, minY, maxX, maxY, width: finalW, height: finalH },
     };
 }
 
@@ -292,6 +468,7 @@ export function createSafetyGate({ lockFrames = DEFAULT_LOCK_FRAMES } = {}) {
                 streak,
                 required,
                 faces: frameCheck.validFaces,
+                boxes: frameCheck.validBoxes || [],
             };
         },
     };

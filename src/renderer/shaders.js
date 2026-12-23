@@ -211,3 +211,45 @@ void main() {
     gl_FragColor = vec4(clamp(sumRgb / 16.0, 0.0, 1.0), 1.0);
 }
 `;
+
+// Localized head-region opaque mosaic (used on deep 70-90 deg side turns when FaceLandmarker
+// drops while the live person silhouette tracks the head). Leaves the surrounding room crisp
+// and covers the entire head/profile with chunky opaque tiles (alpha = 1.0 inside the rounded box).
+// uBox = vec4(minX, minY, maxX, maxY) in top-left normalized [0..1] screen coords.
+export const fragmentShaderRegionMosaic = `
+precision mediump float;
+uniform sampler2D uTex;
+uniform vec4 uBox;
+uniform vec2 uGrid;
+varying vec2 vUV;
+
+void main() {
+    // Convert WebGL bottom-left vUV to top-left screen coordinates to match uBox
+    vec2 screenP = vec2(vUV.x, 1.0 - vUV.y);
+    vec2 bMin = uBox.xy;
+    vec2 bMax = uBox.zw;
+    vec2 bSize = max(bMax - bMin, vec2(0.001));
+    vec2 bCenter = (bMin + bMax) * 0.5;
+    vec2 halfSize = bSize * 0.5;
+
+    // Rounded-rectangle SDF (modest 18% corner radius keeps full face/nose/jaw deeply covered)
+    float radius = min(halfSize.x, halfSize.y) * 0.36;
+    vec2 q = abs(screenP - bCenter) - (halfSize - vec2(radius));
+    float sdf = length(max(q, vec2(0.0))) - radius;
+    if (sdf > 0.0) {
+        discard;
+    }
+
+    vec2 cellSize = 1.0 / uGrid;
+    vec2 cellOrigin = floor(vUV * uGrid) * cellSize;
+    vec3 sumRgb = vec3(0.0);
+    for (int dy = 0; dy < 4; dy++) {
+        for (int dx = 0; dx < 4; dx++) {
+            vec2 offset = vec2((float(dx) + 0.5) * 0.25, (float(dy) + 0.5) * 0.25);
+            vec2 p = clamp(cellOrigin + offset * cellSize, vec2(0.0), vec2(1.0));
+            sumRgb += texture2D(uTex, p).rgb;
+        }
+    }
+    gl_FragColor = vec4(clamp(sumRgb / 16.0, 0.0, 1.0), 1.0);
+}
+`;

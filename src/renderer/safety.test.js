@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import {
     DEFAULT_LOCK_FRAMES,
     REQUIRED_LANDMARKS,
+    computeHeadFallbackBox,
     createSafetyGate,
     evaluateBackgroundFrame,
     normalizeDetectionBox,
@@ -162,6 +163,19 @@ describe("evaluateBackgroundFrame", () => {
         expect(res.reason).toBe("unmasked_face");
     });
 
+    test("allows profile landmarks when allowProfileLandmarks is true and detector drops out", () => {
+        const res = evaluateBackgroundFrame({
+            rawLandmarks: [makeFaceLandmarks()],
+            rawDetections: [],
+            frameWidth: 640,
+            frameHeight: 480,
+            allowProfileLandmarks: true,
+        });
+        expect(res.safe).toBe(true);
+        expect(res.reason).toBe("ok_profile");
+        expect(res.validFaces).toHaveLength(1);
+    });
+
     test("fails closed if any detection or landmark entry is malformed", () => {
         const resBadDet = evaluateBackgroundFrame({
             rawLandmarks: [makeFaceLandmarks()],
@@ -210,5 +224,50 @@ describe("createSafetyGate", () => {
         // Camera reconnect / mode toggle resets immediately.
         gate.reset("camera_disconnected");
         expect(gate.update(safeCheck).allowVideo).toBe(false);
+    });
+});
+
+describe("computeHeadFallbackBox", () => {
+    function makePersonMask(w, h, rects) {
+        const data = new Float32Array(w * h);
+        for (const [x0, y0, x1, y1] of rects) {
+            for (let y = Math.floor(y0 * h); y < Math.ceil(y1 * h); y++) {
+                for (let x = Math.floor(x0 * w); x < Math.ceil(x1 * w); x++) {
+                    if (x >= 0 && x < w && y >= 0 && y < h) data[y * w + x] = 0.95;
+                }
+            }
+        }
+        return data;
+    }
+
+    test("tracks single turned head silhouette with generous padding", () => {
+        const mask = makePersonMask(64, 48, [
+            [0.4, 0.2, 0.6, 0.55],   // head
+            [0.25, 0.55, 0.75, 1.0], // shoulders/torso
+        ]);
+        const res = computeHeadFallbackBox({
+            maskData: mask,
+            maskWidth: 64,
+            maskHeight: 48,
+            lastFaceBox: { minX: 0.42, minY: 0.24, maxX: 0.58, maxY: 0.5, width: 0.16, height: 0.26 },
+        });
+        expect(res.ok).toBe(true);
+        expect(res.box.minX).toBeLessThan(0.4);
+        expect(res.box.maxX).toBeGreaterThan(0.6);
+        expect(res.box.minY).toBeLessThan(0.2);
+        expect(res.box.maxY).toBeGreaterThan(0.55);
+    });
+
+    test("fails safe on empty room or two separated heads in frame", () => {
+        const empty = makePersonMask(64, 48, []);
+        expect(computeHeadFallbackBox({ maskData: empty, maskWidth: 64, maskHeight: 48 }).ok).toBe(false);
+
+        const twoHeads = makePersonMask(64, 48, [
+            [0.15, 0.2, 0.32, 0.55],
+            [0.65, 0.2, 0.82, 0.55],
+        ]);
+        const res = computeHeadFallbackBox({ maskData: twoHeads, maskWidth: 64, maskHeight: 48 });
+        expect(res.ok).toBe(false);
+        expect(res.reason).toBe("multiple_heads");
     });
 });
