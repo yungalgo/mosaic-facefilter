@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-#include "capture_win.hpp"
+#include "capture.hpp"
 #include "mesh_data.hpp"
 #include "tracker.hpp"
 
@@ -91,6 +91,83 @@ void parse_resolution(const char *resStr, int &w, int &h) {
     }
 }
 
+enum class FramingPreset {
+    Square1x1 = 0,
+    Compact4x3 = 1,
+    Portrait4x5 = 2,
+    FullCamera = 3,
+};
+
+FramingPreset parse_framing(const char *s) {
+    if (!s) return FramingPreset::Square1x1;
+    const std::string v(s);
+    if (v == "4:3") return FramingPreset::Compact4x3;
+    if (v == "4:5") return FramingPreset::Portrait4x5;
+    if (v == "full") return FramingPreset::FullCamera;
+    return FramingPreset::Square1x1;
+}
+
+int parse_output_height(const char *s) {
+    if (!s) return 400;
+    const std::string v(s);
+    if (v == "300") return 300;
+    if (v == "540") return 540;
+    if (v == "native") return 0;
+    return 400;
+}
+
+struct CropLayout {
+    uint32_t subX = 0;
+    uint32_t subY = 0;
+    uint32_t subW = 480;
+    uint32_t subH = 480;
+    uint32_t outW = 400;
+    uint32_t outH = 400;
+};
+
+CropLayout compute_crop_layout(uint32_t srcW, uint32_t srcH, FramingPreset framing, int outputHeight, int zoomPct) {
+    const uint32_t W = std::max<uint32_t>(16, srcW);
+    const uint32_t H = std::max<uint32_t>(16, srcH);
+    const float fw = static_cast<float>(W);
+    const float fh = static_cast<float>(H);
+    const float srcRatio = fw / fh;
+
+    float targetRatio = srcRatio;
+    switch (framing) {
+    case FramingPreset::Square1x1:   targetRatio = 1.0f; break;
+    case FramingPreset::Compact4x3:  targetRatio = 4.0f / 3.0f; break;
+    case FramingPreset::Portrait4x5: targetRatio = 4.0f / 5.0f; break;
+    case FramingPreset::FullCamera:  targetRatio = srcRatio; break;
+    }
+
+    float baseW = fw;
+    float baseH = fh;
+    if (srcRatio > targetRatio) {
+        baseH = fh;
+        baseW = fh * targetRatio;
+    } else {
+        baseW = fw;
+        baseH = fw / targetRatio;
+    }
+
+    const float zoom = std::max(1.0f, std::min(1.6f, static_cast<float>(zoomPct) / 100.0f));
+    const uint32_t subW = std::max<uint32_t>(16, std::min(W, static_cast<uint32_t>(std::lround(baseW / zoom))));
+    const uint32_t subH = std::max<uint32_t>(16, std::min(H, static_cast<uint32_t>(std::lround(baseH / zoom))));
+    const uint32_t subX = (W - subW) / 2;
+    const uint32_t subY = (H - subH) / 2;
+
+    uint32_t outW = subW;
+    uint32_t outH = subH;
+    if (outputHeight > 0) {
+        outH = static_cast<uint32_t>(outputHeight);
+        outW = std::max<uint32_t>(
+            16,
+            static_cast<uint32_t>(std::lround(static_cast<float>(outH) * static_cast<float>(subW) / static_cast<float>(subH))));
+    }
+
+    return CropLayout{subX, subY, subW, subH, outW, outH};
+}
+
 struct MosaicCameraSource {
     // Configuration (guarded by cfg_mtx_ when read by worker thread)
     std::mutex cfg_mtx_;
@@ -102,12 +179,18 @@ struct MosaicCameraSource {
     int tiles_u_ = 12;
     int tiles_v_ = 14;
     bool flip_h_ = false;
+    FramingPreset framing_ = FramingPreset::Square1x1;
+    int output_height_ = 400;
+    int zoom_pct_ = 100;
+
+    std::atomic<uint32_t> out_w_{400};
+    std::atomic<uint32_t> out_h_{400};
 
     // Tracker + mesh data (tracker_ is accessed from capture callback thread or during lifecycle reset)
     std::mutex tracker_mtx_;
     FaceTracker tracker_;
     CanonicalMeshData mesh_;
-    WinCameraCapture capture_;
+    CameraCapture capture_;
 
     // Shared snapshot handoff between worker thread and OBS graphics thread
     std::mutex frame_mtx_;
@@ -332,6 +415,9 @@ struct MosaicCameraSource {
         const int tu = std::max(6, std::min(24, static_cast<int>(obs_data_get_int(settings, "tiles_u"))));
         const int tv = std::max(6, std::min(28, static_cast<int>(obs_data_get_int(settings, "tiles_v"))));
         const bool flipH = obs_data_get_bool(settings, "flip_h");
+        const FramingPreset newFraming = parse_framing(obs_data_get_string(settings, "framing"));
+        const int newOutH = parse_output_height(obs_data_get_string(settings, "output_size"));
+        const int newZoom = std::max(100, std::min(160, static_cast<int>(obs_data_get_int(settings, "zoom_pct"))));
 
         int newW = 640, newH = 480;
         parse_resolution(resStr, newW, newH);
@@ -356,7 +442,13 @@ struct MosaicCameraSource {
             tiles_u_ = tu;
             tiles_v_ = tv;
             flip_h_ = flipH;
+            framing_ = newFraming;
+            output_height_ = newOutH;
+            zoom_pct_ = newZoom;
         }
+        const auto lay = compute_crop_layout(cur_w_, cur_h_, newFraming, newOutH, newZoom);
+        out_w_.store(lay.outW);
+        out_h_.store(lay.outH);
 
         if (modeChanged) {
             mark_offline("mode_changed");
@@ -467,6 +559,8 @@ struct MosaicCameraSource {
         auto *uvA = static_cast<vec2 *>(da->tvarray[0].array);
         auto *uvB = static_cast<vec2 *>(db->tvarray[0].array);
 
+        const bool isOpenGL = (gs_get_device_type() == GS_DEVICE_OPENGL);
+
         for (size_t t = 0; t < vb_num_verts_; ++t) {
             const uint16_t idx = mesh_.indices[t];
             const auto &p = lm[idx];
@@ -479,13 +573,16 @@ struct MosaicCameraSource {
                 sy = centerY + (sy - centerY) * kFaceScaleYUp;
             }
 
-            // Nearest landmark (zmin, e.g. nose) -> z = 0.05; farthest (zmax) -> z = 0.95.
-            const float sz = 0.05f + 0.90f * ((p.z - zmin) / zSpan);
+            // With gs_ortho(..., -1.0f, 1.0f):
+            //  - OpenGL maps z = +0.90 to depth 0.05 (nearest) and z = -0.90 to depth 0.95 (farthest).
+            //  - D3D11  maps z = -0.90 to depth 0.05 (nearest) and z = +0.90 to depth 0.95 (farthest).
+            const float zFrac = (p.z - zmin) / zSpan;
+            const float sz = isOpenGL ? (0.90f - 1.80f * zFrac) : (-0.90f + 1.80f * zFrac);
             const float u = mesh_.uvs[static_cast<size_t>(idx) * 2 + 0];
             const float v = mesh_.uvs[static_cast<size_t>(idx) * 2 + 1];
 
             // Pass A: rasterize into canonical UV space [0..1]x[0..1], sampling camera at (sx/W, sy/H).
-            vec3_set(&da->points[t], u, v, 0.5f);
+            vec3_set(&da->points[t], u, v, 0.0f);
             vec2_set(&uvA[t], sx * invW, sy * invH);
 
             // Pass B: rasterize into screen space [0..W]x[0..H] with 3D depth sz, sampling canonical UV (u, v).
@@ -513,7 +610,7 @@ struct MosaicCameraSource {
         const vec4 colorFallbackSolid = make_vec4(0.08f, 0.08f, 0.08f, 1.0f);
         gs_texrender_reset(canon);
         if (gs_texrender_begin(canon, kCanonSize, kCanonSize)) {
-            gs_ortho(0.0f, 1.0f, 0.0f, 1.0f, 0.0f, 1.0f);
+            gs_ortho(0.0f, 1.0f, 0.0f, 1.0f, -1.0f, 1.0f);
             gs_clear(GS_CLEAR_COLOR, &colorTransparent, 1.0f, 0);
             gs_enable_blending(false);
             gs_enable_depth_test(false);
@@ -531,7 +628,7 @@ struct MosaicCameraSource {
         // 2. TILE DOWNSAMPLE: 4x4 box filter 512x512 -> tilesU x tilesV.
         gs_texrender_reset(fbo_small_);
         if (gs_texrender_begin(fbo_small_, static_cast<uint32_t>(tilesU), static_cast<uint32_t>(tilesV))) {
-            gs_ortho(0.0f, static_cast<float>(tilesU), 0.0f, static_cast<float>(tilesV), 0.0f, 1.0f);
+            gs_ortho(0.0f, static_cast<float>(tilesU), 0.0f, static_cast<float>(tilesV), -1.0f, 1.0f);
             gs_clear(GS_CLEAR_COLOR, &colorTransparent, 1.0f, 0);
             gs_enable_blending(false);
             gs_enable_depth_test(false);
@@ -547,7 +644,7 @@ struct MosaicCameraSource {
         // 3. OPAQUE UPSAMPLE: Point-sample tilesU x tilesV -> 512x512 with solid opaque fallback.
         gs_texrender_reset(canon);
         if (gs_texrender_begin(canon, kCanonSize, kCanonSize)) {
-            gs_ortho(0.0f, static_cast<float>(kCanonSize), 0.0f, static_cast<float>(kCanonSize), 0.0f, 1.0f);
+            gs_ortho(0.0f, static_cast<float>(kCanonSize), 0.0f, static_cast<float>(kCanonSize), -1.0f, 1.0f);
             gs_clear(GS_CLEAR_COLOR, &colorFallbackSolid, 1.0f, 0);
             gs_enable_blending(false);
             gs_enable_depth_test(false);
@@ -562,15 +659,24 @@ struct MosaicCameraSource {
 
         int tilesU = 12, tilesV = 14;
         bool flipH = false;
+        FramingPreset framing = FramingPreset::Square1x1;
+        int outputHeight = 400;
+        int zoomPct = 100;
         {
             std::lock_guard<std::mutex> lock(cfg_mtx_);
             tilesU = tiles_u_;
             tilesV = tiles_v_;
             flipH = flip_h_;
+            framing = framing_;
+            outputHeight = output_height_;
+            zoomPct = zoom_pct_;
         }
 
         const uint32_t W = std::max<uint32_t>(16, cur_w_);
         const uint32_t H = std::max<uint32_t>(16, cur_h_);
+        const CropLayout crop = compute_crop_layout(W, H, framing, outputHeight, zoomPct);
+        out_w_.store(crop.outW);
+        out_h_.store(crop.outH);
 
         // Fail-closed guard: if camera texture doesn't exist yet, force blank output.
         OutputAction action = cur_result_.action;
@@ -597,7 +703,7 @@ struct MosaicCameraSource {
         const vec4 colorChromaGreen = make_vec4(0.0f, 1.0f, 0.0f, 1.0f);
         gs_texrender_reset(fbo_out_);
         if (gs_texrender_begin(fbo_out_, W, H)) {
-            gs_ortho(0.0f, static_cast<float>(W), 0.0f, static_cast<float>(H), 0.0f, 1.0f);
+            gs_ortho(0.0f, static_cast<float>(W), 0.0f, static_cast<float>(H), -1.0f, 1.0f);
             gs_enable_blending(false);
             gs_enable_depth_test(false);
             gs_set_cull_mode(GS_NEITHER);
@@ -685,14 +791,21 @@ struct MosaicCameraSource {
         gs_set_cull_mode(prevCull);
         gs_blend_state_pop();
 
-        // Step 3: Draw composed opaque output texture onto OBS's scene with full native transform support.
+        // Step 3: Draw center-cropped, scaled opaque output texture onto OBS's scene.
         gs_texture_t *outTex = gs_texrender_get_texture(fbo_out_);
         if (outTex) {
+            gs_matrix_push();
+            gs_matrix_scale3f(
+                static_cast<float>(crop.outW) / static_cast<float>(crop.subW),
+                static_cast<float>(crop.outH) / static_cast<float>(crop.subH),
+                1.0f);
             gs_effect_t *baseFx = obs_get_base_effect(OBS_EFFECT_DEFAULT);
             gs_effect_set_texture(gs_effect_get_param_by_name(baseFx, "image"), outTex);
             while (gs_effect_loop(baseFx, "Draw")) {
-                gs_draw_sprite(outTex, flipH ? GS_FLIP_U : 0, W, H);
+                gs_draw_sprite_subregion(
+                    outTex, flipH ? GS_FLIP_U : 0, crop.subX, crop.subY, crop.subW, crop.subH);
             }
+            gs_matrix_pop();
         }
     }
 };
@@ -718,6 +831,9 @@ bool obs_module_load(void) {
         obs_data_set_default_string(s, "device_id", "");
         obs_data_set_default_string(s, "resolution", "640x480");
         obs_data_set_default_string(s, "mode", "show_bg");
+        obs_data_set_default_string(s, "framing", "1:1");
+        obs_data_set_default_string(s, "output_size", "400");
+        obs_data_set_default_int(s, "zoom_pct", 100);
         obs_data_set_default_bool(s, "head_fallback", true);
         obs_data_set_default_int(s, "tiles_u", 12);
         obs_data_set_default_int(s, "tiles_v", 14);
@@ -750,8 +866,8 @@ bool obs_module_load(void) {
 
     info.destroy = [](void *p) { delete static_cast<MosaicCameraSource *>(p); };
 
-    info.get_width = [](void *p) { return static_cast<MosaicCameraSource *>(p)->cur_w_; };
-    info.get_height = [](void *p) { return static_cast<MosaicCameraSource *>(p)->cur_h_; };
+    info.get_width = [](void *p) { return static_cast<MosaicCameraSource *>(p)->out_w_.load(); };
+    info.get_height = [](void *p) { return static_cast<MosaicCameraSource *>(p)->out_h_.load(); };
 
     info.get_properties = [](void *p) -> obs_properties_t * {
         obs_properties_t *props = obs_properties_create();
@@ -785,6 +901,21 @@ bool obs_module_load(void) {
         obs_property_list_add_string(modeList, "Show Background", "show_bg");
         obs_property_list_add_string(modeList, "Face Only (Chroma Green)", "face_only");
 
+        obs_property_t *framingList = obs_properties_add_list(
+            props, "framing", "Framing", OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_STRING);
+        obs_property_list_add_string(framingList, "Square (1:1) - Recommended", "1:1");
+        obs_property_list_add_string(framingList, "Compact (4:3)", "4:3");
+        obs_property_list_add_string(framingList, "Portrait (4:5)", "4:5");
+        obs_property_list_add_string(framingList, "Full Camera (Uncropped)", "full");
+
+        obs_property_t *sizeList = obs_properties_add_list(
+            props, "output_size", "Output Size", OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_STRING);
+        obs_property_list_add_string(sizeList, "Corner Cam (400px)", "400");
+        obs_property_list_add_string(sizeList, "Small Corner (300px)", "300");
+        obs_property_list_add_string(sizeList, "Medium (540px)", "540");
+        obs_property_list_add_string(sizeList, "Native Camera Size", "native");
+
+        obs_properties_add_int_slider(props, "zoom_pct", "Zoom (%)", 100, 160, 5);
         obs_properties_add_bool(props, "head_fallback", "Side-turn head-only mosaic (keep room crisp)");
         obs_properties_add_int_slider(props, "tiles_u", "Mosaic Columns", 6, 24, 1);
         obs_properties_add_int_slider(props, "tiles_v", "Mosaic Rows", 6, 28, 1);

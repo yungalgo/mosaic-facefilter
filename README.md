@@ -8,12 +8,14 @@ Real-time stylized 3D face pixelation for streaming and recording. Keeps your id
 
 | Option | Platform | How it works in OBS |
 |---|---|---|
-| **Native OBS Plugin (`Mosaic Camera`)** | Windows OBS Studio 30+ | Direct OBS Input Source (`+` -> `Mosaic Camera`). Raw webcam never exists as a source in OBS. Zero Electron window or Window Capture needed. |
+| **Native OBS Plugin (`Mosaic Camera`)** | Windows & macOS (Apple Silicon) OBS Studio 30+ | Direct OBS Input Source (`+` -> `Mosaic Camera`). Raw webcam never exists as a source in OBS. Zero Electron window or Window Capture needed. |
 | **Desktop App (Electron)** | macOS & Windows | Standalone preview window with local bundled MediaPipe models (zero CDN fetches). |
 
-## Native OBS Studio Plugin (Windows)
+## Native OBS Studio Plugin (Windows & macOS)
 
-The native `Mosaic Camera` source reads your webcam directly via Windows Media Foundation, runs MediaPipe face detection, 468-point face mesh tracking, and side-turn head segmentation locally via bundled ONNX Runtime CPU (`~2.3 ms/frame`), and renders the opaque 2-pass GPU mosaic straight inside OBS Studio.
+The native `Mosaic Camera` source reads your webcam directly via Windows Media Foundation or macOS AVFoundation, runs MediaPipe face detection, 468-point face mesh tracking, and side-turn head segmentation locally via bundled ONNX Runtime CPU (`~2.3 ms/frame`), and renders the opaque 2-pass GPU mosaic straight inside OBS Studio.
+
+Default framing is **Square (`1:1`) at `400x400`** (classic coding/vibecoding corner cam that drops into the top-left corner at `(0, 0)` with no wasted horizontal wall space). You can switch to `Compact (4:3)`, `Portrait (4:5)`, `Full Camera`, resize (`300px` / `400px` / `540px` / `Native`), or adjust `Zoom (%)` directly in the OBS Source Properties.
 
 ### Safety design (fail-closed)
 - **Zero raw frames on startup or reconnect:** Output stays opaque black until camera frames arrive, models load, and 3 consecutive frames confirm every detected face is covered.
@@ -26,6 +28,18 @@ The native `Mosaic Camera` source reads your webcam directly via Windows Media F
 1. Download `mosaic-camera-obs-win64.zip` from GitHub Actions / Releases and extract it.
 2. Run `.\install-windows.ps1` (installs to `C:\ProgramData\obs-studio\plugins\mosaic-camera\`, no edits to `Program Files`).
 3. Restart OBS Studio, click **+** under **Sources**, and choose **Mosaic Camera**.
+
+### Install (macOS Apple Silicon)
+
+1. Download `mosaic-camera-obs-macos-arm64.zip` from GitHub Actions / Releases and unzip it.
+2. Copy `mosaic-camera.plugin` into `~/Library/Application Support/obs-studio/plugins/`.
+3. Restart OBS Studio, click **+** under **Sources**, and choose **Mosaic Camera**.
+
+Or build and install directly from source (requires Xcode Command Line Tools and CMake):
+
+```bash
+./obs/build-macos-plugin.sh
+```
 
 ### Build from source (Windows)
 

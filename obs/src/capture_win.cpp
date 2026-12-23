@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-#include "capture_win.hpp"
+#include "capture.hpp"
 
 #ifdef _WIN32
 
@@ -254,7 +254,7 @@ std::string pick_default_camera(const std::vector<CameraDeviceInfo> &devices) {
     return devices[0].symbolicLink;
 }
 
-void WinCameraCapture::start(
+void CameraCapture::start(
     const std::string &symbolicLink,
     int preferredWidth,
     int preferredHeight,
@@ -265,7 +265,7 @@ void WinCameraCapture::start(
     stop_flag_.store(false);
     running_.store(true);
     worker_ = std::thread(
-        &WinCameraCapture::worker_loop,
+        &CameraCapture::worker_loop,
         this,
         symbolicLink,
         preferredWidth,
@@ -274,7 +274,7 @@ void WinCameraCapture::start(
         std::move(onOffline));
 }
 
-void WinCameraCapture::stop() {
+void CameraCapture::stop() {
     stop_flag_.store(true);
     if (worker_.joinable()) {
         worker_.join();
@@ -282,7 +282,7 @@ void WinCameraCapture::stop() {
     running_.store(false);
 }
 
-void WinCameraCapture::worker_loop(
+void CameraCapture::worker_loop(
     std::string symbolicLink,
     int preferredWidth,
     int preferredHeight,
@@ -426,9 +426,8 @@ namespace mosaic {
 
 std::vector<CameraDeviceInfo> enumerate_cameras() { return {}; }
 std::string pick_default_camera(const std::vector<CameraDeviceInfo> &) { return {}; }
-void WinCameraCapture::start(const std::string &, int, int, FrameCallback, OfflineCallback) {}
-void WinCameraCapture::stop() {}
-void WinCameraCapture::worker_loop(std::string, int, int, FrameCallback, OfflineCallback) {}
+void CameraCapture::start(const std::string &, int, int, FrameCallback, OfflineCallback) {}
+void CameraCapture::stop() {}
 
 } // namespace mosaic
 

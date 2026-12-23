@@ -52,3 +52,22 @@ jobs:
           path: |
             dist/mosaic-camera-obs-win64.zip
             dist/mosaic-camera-obs-win64.zip.sha256
+
+  obs-plugin-macos-arm64:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build mosaic-camera.plugin and run macOS ONNX tests
+        run: ./obs/build-macos-plugin.sh --no-install --download-obs --obs-version 31.0.4
+      - name: Package mosaic-camera-obs-macos-arm64.zip
+        run: |
+          mkdir -p dist
+          (cd obs/build-mac/stage && zip -qry "$GITHUB_WORKSPACE/dist/mosaic-camera-obs-macos-arm64.zip" mosaic-camera.plugin)
+          (cd dist && shasum -a 256 mosaic-camera-obs-macos-arm64.zip > mosaic-camera-obs-macos-arm64.zip.sha256)
+          cat dist/mosaic-camera-obs-macos-arm64.zip.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mosaic-camera-obs-macos-arm64
+          path: |
+            dist/mosaic-camera-obs-macos-arm64.zip
+            dist/mosaic-camera-obs-macos-arm64.zip.sha256

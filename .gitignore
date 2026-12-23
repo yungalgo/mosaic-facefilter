@@ -6,6 +6,7 @@ dist/
 .env.*
 obs/.build-cache/
 obs/build/
+obs/build-mac/
 outputs/
 
 
