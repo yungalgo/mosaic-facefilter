@@ -99,30 +99,30 @@ enum class FramingPreset {
 };
 
 FramingPreset parse_framing(const char *s) {
-    if (!s) return FramingPreset::Square1x1;
+    if (!s) return FramingPreset::Compact4x3;
     const std::string v(s);
-    if (v == "4:3") return FramingPreset::Compact4x3;
+    if (v == "1:1") return FramingPreset::Square1x1;
     if (v == "4:5") return FramingPreset::Portrait4x5;
     if (v == "full") return FramingPreset::FullCamera;
-    return FramingPreset::Square1x1;
+    return FramingPreset::Compact4x3;
 }
 
 int parse_output_height(const char *s) {
-    if (!s) return 400;
+    if (!s) return 480;
     const std::string v(s);
-    if (v == "300") return 300;
-    if (v == "540") return 540;
+    if (v == "360") return 360;
+    if (v == "720") return 720;
     if (v == "native") return 0;
-    return 400;
+    return 480;
 }
 
 struct CropLayout {
     uint32_t subX = 0;
     uint32_t subY = 0;
-    uint32_t subW = 480;
+    uint32_t subW = 640;
     uint32_t subH = 480;
-    uint32_t outW = 400;
-    uint32_t outH = 400;
+    uint32_t outW = 640;
+    uint32_t outH = 480;
 };
 
 CropLayout compute_crop_layout(uint32_t srcW, uint32_t srcH, FramingPreset framing, int outputHeight, int zoomPct) {
@@ -179,12 +179,12 @@ struct MosaicCameraSource {
     int tiles_u_ = 12;
     int tiles_v_ = 14;
     bool flip_h_ = false;
-    FramingPreset framing_ = FramingPreset::Square1x1;
-    int output_height_ = 400;
+    FramingPreset framing_ = FramingPreset::Compact4x3;
+    int output_height_ = 480;
     int zoom_pct_ = 100;
 
-    std::atomic<uint32_t> out_w_{400};
-    std::atomic<uint32_t> out_h_{400};
+    std::atomic<uint32_t> out_w_{640};
+    std::atomic<uint32_t> out_h_{480};
 
     // Tracker + mesh data (tracker_ is accessed from capture callback thread or during lifecycle reset)
     std::mutex tracker_mtx_;
@@ -659,8 +659,8 @@ struct MosaicCameraSource {
 
         int tilesU = 12, tilesV = 14;
         bool flipH = false;
-        FramingPreset framing = FramingPreset::Square1x1;
-        int outputHeight = 400;
+        FramingPreset framing = FramingPreset::Compact4x3;
+        int outputHeight = 480;
         int zoomPct = 100;
         {
             std::lock_guard<std::mutex> lock(cfg_mtx_);
@@ -831,8 +831,8 @@ bool obs_module_load(void) {
         obs_data_set_default_string(s, "device_id", "");
         obs_data_set_default_string(s, "resolution", "640x480");
         obs_data_set_default_string(s, "mode", "show_bg");
-        obs_data_set_default_string(s, "framing", "1:1");
-        obs_data_set_default_string(s, "output_size", "400");
+        obs_data_set_default_string(s, "framing", "4:3");
+        obs_data_set_default_string(s, "output_size", "480");
         obs_data_set_default_int(s, "zoom_pct", 100);
         obs_data_set_default_bool(s, "head_fallback", true);
         obs_data_set_default_int(s, "tiles_u", 12);
@@ -903,16 +903,16 @@ bool obs_module_load(void) {
 
         obs_property_t *framingList = obs_properties_add_list(
             props, "framing", "Framing", OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_STRING);
-        obs_property_list_add_string(framingList, "Square (1:1) - Recommended", "1:1");
-        obs_property_list_add_string(framingList, "Compact (4:3)", "4:3");
+        obs_property_list_add_string(framingList, "Standard (4:3) - Recommended", "4:3");
+        obs_property_list_add_string(framingList, "Square (1:1)", "1:1");
         obs_property_list_add_string(framingList, "Portrait (4:5)", "4:5");
         obs_property_list_add_string(framingList, "Full Camera (Uncropped)", "full");
 
         obs_property_t *sizeList = obs_properties_add_list(
             props, "output_size", "Output Size", OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_STRING);
-        obs_property_list_add_string(sizeList, "Corner Cam (400px)", "400");
-        obs_property_list_add_string(sizeList, "Small Corner (300px)", "300");
-        obs_property_list_add_string(sizeList, "Medium (540px)", "540");
+        obs_property_list_add_string(sizeList, "Standard 480p (640x480 in 4:3)", "480");
+        obs_property_list_add_string(sizeList, "Compact 360p (480x360 in 4:3)", "360");
+        obs_property_list_add_string(sizeList, "HD 720p (960x720 in 4:3)", "720");
         obs_property_list_add_string(sizeList, "Native Camera Size", "native");
 
         obs_properties_add_int_slider(props, "zoom_pct", "Zoom (%)", 100, 160, 5);
