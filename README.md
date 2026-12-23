@@ -15,7 +15,7 @@ Real-time stylized 3D face pixelation for streaming and recording. Keeps your id
 
 The native `Mosaic Camera` source reads your webcam directly via Windows Media Foundation or macOS AVFoundation, runs MediaPipe face detection, 468-point face mesh tracking, and side-turn head segmentation locally via bundled ONNX Runtime CPU (`~2.3 ms/frame`), and renders the opaque 2-pass GPU mosaic straight inside OBS Studio.
 
-Default framing is **Standard `4:3` at `640x480`** (classic webcam corner overlay that drops into the top-left corner at `(0, 0)`, trims excess 16:9 side walls, and equals exactly 1/4 width by 1/3 height on a 2560x1440 canvas). You can switch to `Square (1:1)`, `Portrait (4:5)`, `Full Camera`, change output height (`360p` / `480p` / `720p` / `Native`), or adjust `Zoom (%)` directly in the OBS Source Properties.
+Default framing is **Streamer Corner (`5:4`) at `32%` of your OBS canvas height** (`432x346` on 1080p, `576x460` on 1440p, `448x358` on 1728x1117), automatically landing flush in the top-left corner at `(0, 0)` with zero manual resizing. You can switch to `Standard (4:3)`, `Square (1:1)`, `Portrait (4:5)`, `Full Camera`, pick an explicit height (`360p` / `480p` / `720p` / `Native`), or adjust `Zoom (%)` directly in OBS Source Properties.
 
 ### Safety design (fail-closed)
 - **Zero raw frames on startup or reconnect:** Output stays opaque black until camera frames arrive, models load, and 3 consecutive frames confirm every detected face is covered.

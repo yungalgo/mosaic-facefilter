@@ -92,40 +92,56 @@ void parse_resolution(const char *resStr, int &w, int &h) {
 }
 
 enum class FramingPreset {
-    Square1x1 = 0,
-    Compact4x3 = 1,
-    Portrait4x5 = 2,
-    FullCamera = 3,
+    Corner5x4 = 0,
+    Standard4x3 = 1,
+    Square1x1 = 2,
+    Portrait4x5 = 3,
+    FullCamera = 4,
 };
 
 FramingPreset parse_framing(const char *s) {
-    if (!s) return FramingPreset::Compact4x3;
+    if (!s) return FramingPreset::Corner5x4;
     const std::string v(s);
+    if (v == "4:3") return FramingPreset::Standard4x3;
     if (v == "1:1") return FramingPreset::Square1x1;
     if (v == "4:5") return FramingPreset::Portrait4x5;
     if (v == "full") return FramingPreset::FullCamera;
-    return FramingPreset::Compact4x3;
+    return FramingPreset::Corner5x4;
 }
 
+// Returns -1 for Auto (32% of OBS canvas height), 0 for Native camera size, or explicit px height.
 int parse_output_height(const char *s) {
-    if (!s) return 480;
+    if (!s) return -1;
     const std::string v(s);
     if (v == "360") return 360;
+    if (v == "480") return 480;
     if (v == "720") return 720;
     if (v == "native") return 0;
-    return 480;
+    return -1;
+}
+
+uint32_t resolve_output_height(int outputHeightSetting) {
+    if (outputHeightSetting == -1) {
+        obs_video_info ovi{};
+        if (obs_get_video_info(&ovi) && ovi.base_height >= 240) {
+            const uint32_t h = static_cast<uint32_t>(std::lround(static_cast<double>(ovi.base_height) * 0.32));
+            return std::max<uint32_t>(64, (h + 1u) & ~1u);
+        }
+        return 360;
+    }
+    return static_cast<uint32_t>(std::max(0, outputHeightSetting));
 }
 
 struct CropLayout {
     uint32_t subX = 0;
     uint32_t subY = 0;
-    uint32_t subW = 640;
+    uint32_t subW = 600;
     uint32_t subH = 480;
-    uint32_t outW = 640;
-    uint32_t outH = 480;
+    uint32_t outW = 450;
+    uint32_t outH = 360;
 };
 
-CropLayout compute_crop_layout(uint32_t srcW, uint32_t srcH, FramingPreset framing, int outputHeight, int zoomPct) {
+CropLayout compute_crop_layout(uint32_t srcW, uint32_t srcH, FramingPreset framing, int outputHeightSetting, int zoomPct) {
     const uint32_t W = std::max<uint32_t>(16, srcW);
     const uint32_t H = std::max<uint32_t>(16, srcH);
     const float fw = static_cast<float>(W);
@@ -134,8 +150,9 @@ CropLayout compute_crop_layout(uint32_t srcW, uint32_t srcH, FramingPreset frami
 
     float targetRatio = srcRatio;
     switch (framing) {
+    case FramingPreset::Corner5x4:   targetRatio = 5.0f / 4.0f; break;
+    case FramingPreset::Standard4x3: targetRatio = 4.0f / 3.0f; break;
     case FramingPreset::Square1x1:   targetRatio = 1.0f; break;
-    case FramingPreset::Compact4x3:  targetRatio = 4.0f / 3.0f; break;
     case FramingPreset::Portrait4x5: targetRatio = 4.0f / 5.0f; break;
     case FramingPreset::FullCamera:  targetRatio = srcRatio; break;
     }
@@ -158,11 +175,12 @@ CropLayout compute_crop_layout(uint32_t srcW, uint32_t srcH, FramingPreset frami
 
     uint32_t outW = subW;
     uint32_t outH = subH;
-    if (outputHeight > 0) {
-        outH = static_cast<uint32_t>(outputHeight);
-        outW = std::max<uint32_t>(
-            16,
-            static_cast<uint32_t>(std::lround(static_cast<float>(outH) * static_cast<float>(subW) / static_cast<float>(subH))));
+    const uint32_t targetH = resolve_output_height(outputHeightSetting);
+    if (targetH > 0) {
+        outH = targetH;
+        const uint32_t rawW = static_cast<uint32_t>(
+            std::lround(static_cast<float>(outH) * static_cast<float>(subW) / static_cast<float>(subH)));
+        outW = std::max<uint32_t>(16, (rawW + 1u) & ~1u);
     }
 
     return CropLayout{subX, subY, subW, subH, outW, outH};
@@ -179,12 +197,13 @@ struct MosaicCameraSource {
     int tiles_u_ = 12;
     int tiles_v_ = 14;
     bool flip_h_ = false;
-    FramingPreset framing_ = FramingPreset::Compact4x3;
-    int output_height_ = 480;
+    FramingPreset framing_ = FramingPreset::Corner5x4;
+    int output_height_ = -1;
     int zoom_pct_ = 100;
 
-    std::atomic<uint32_t> out_w_{640};
-    std::atomic<uint32_t> out_h_{480};
+    std::atomic<uint32_t> out_w_{450};
+    std::atomic<uint32_t> out_h_{360};
+    bool logged_layout_ = false;
 
     // Tracker + mesh data (tracker_ is accessed from capture callback thread or during lifecycle reset)
     std::mutex tracker_mtx_;
@@ -659,8 +678,8 @@ struct MosaicCameraSource {
 
         int tilesU = 12, tilesV = 14;
         bool flipH = false;
-        FramingPreset framing = FramingPreset::Compact4x3;
-        int outputHeight = 480;
+        FramingPreset framing = FramingPreset::Corner5x4;
+        int outputHeight = -1;
         int zoomPct = 100;
         {
             std::lock_guard<std::mutex> lock(cfg_mtx_);
@@ -677,6 +696,11 @@ struct MosaicCameraSource {
         const CropLayout crop = compute_crop_layout(W, H, framing, outputHeight, zoomPct);
         out_w_.store(crop.outW);
         out_h_.store(crop.outH);
+        if (!logged_layout_ && camera_tex_) {
+            logged_layout_ = true;
+            blog(LOG_INFO, "[mosaic-camera] Active framing: cam=%ux%u crop=%ux%u out=%ux%u",
+                 W, H, crop.subW, crop.subH, crop.outW, crop.outH);
+        }
 
         // Fail-closed guard: if camera texture doesn't exist yet, force blank output.
         OutputAction action = cur_result_.action;
@@ -831,8 +855,8 @@ bool obs_module_load(void) {
         obs_data_set_default_string(s, "device_id", "");
         obs_data_set_default_string(s, "resolution", "640x480");
         obs_data_set_default_string(s, "mode", "show_bg");
-        obs_data_set_default_string(s, "framing", "4:3");
-        obs_data_set_default_string(s, "output_size", "480");
+        obs_data_set_default_string(s, "framing", "5:4");
+        obs_data_set_default_string(s, "output_size", "auto");
         obs_data_set_default_int(s, "zoom_pct", 100);
         obs_data_set_default_bool(s, "head_fallback", true);
         obs_data_set_default_int(s, "tiles_u", 12);
@@ -903,16 +927,18 @@ bool obs_module_load(void) {
 
         obs_property_t *framingList = obs_properties_add_list(
             props, "framing", "Framing", OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_STRING);
-        obs_property_list_add_string(framingList, "Standard (4:3) - Recommended", "4:3");
+        obs_property_list_add_string(framingList, "Streamer Corner (5:4) - Recommended", "5:4");
+        obs_property_list_add_string(framingList, "Standard (4:3)", "4:3");
         obs_property_list_add_string(framingList, "Square (1:1)", "1:1");
         obs_property_list_add_string(framingList, "Portrait (4:5)", "4:5");
         obs_property_list_add_string(framingList, "Full Camera (Uncropped)", "full");
 
         obs_property_t *sizeList = obs_properties_add_list(
             props, "output_size", "Output Size", OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_STRING);
-        obs_property_list_add_string(sizeList, "Standard 480p (640x480 in 4:3)", "480");
-        obs_property_list_add_string(sizeList, "Compact 360p (480x360 in 4:3)", "360");
-        obs_property_list_add_string(sizeList, "HD 720p (960x720 in 4:3)", "720");
+        obs_property_list_add_string(sizeList, "Auto Corner (32% canvas height)", "auto");
+        obs_property_list_add_string(sizeList, "Compact 360p", "360");
+        obs_property_list_add_string(sizeList, "Standard 480p", "480");
+        obs_property_list_add_string(sizeList, "HD 720p", "720");
         obs_property_list_add_string(sizeList, "Native Camera Size", "native");
 
         obs_properties_add_int_slider(props, "zoom_pct", "Zoom (%)", 100, 160, 5);
