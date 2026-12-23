@@ -24,14 +24,12 @@ import {
     fragmentShaderFullMosaic,
     fragmentShaderRegionMosaic,
     fragmentShaderMasked,
-    fragmentShaderScramble,
 } from "./shaders.js";
 
 const video = document.getElementById('webcam');
 const canvas = document.getElementById('output');
 const cameraSelect = document.getElementById('cameraSelect');
 const faceOnlyToggle = document.getElementById('faceOnlyToggle');
-const scrambleToggle = document.getElementById('scrambleToggle');
 const showBgToggle = document.getElementById('showBgToggle');
 const safetyStatus = document.getElementById('safetyStatus');
 const gl = canvas.getContext('webgl', {
@@ -72,83 +70,6 @@ const MAX_FACES = 5;
 const STALE_FRAME_MS = 1500;
 const RECONNECT_DELAY_MS = 1500;
 
-// ---------------------------------------------------------------------------
-// Anti-reconstruction: configuration
-// ---------------------------------------------------------------------------
-
-// Geometry distortion amplitude (fraction of face bounding box).
-// Higher = more warping, harder to reconstruct, but more visual distortion.
-const DISTORT_AMPLITUDE = 0.012;
-
-// Base rotation interval (ms) for entropy subkeys. Each key (geometry and
-// color) rotates independently; actual interval = BASE ± JITTER_MS/2.
-const SUBKEY_ROTATE_MS = 1000;
-
-// Random ± jitter added to each rotation interval so the rotation cadence
-// has no fixed period that could be used as a synchronisation fingerprint.
-const JITTER_MS = 300;
-
-// Geometry crossfade duration (ms). On geometry-key rotation the displacement
-// field lerps from old to new so head shape morphs smoothly.
-const GEOM_HYSTERESIS_MS = 200;
-
-// Black-tile mask duration (ms). On color-key rotation the face tiles fade
-// briefly to black, destroying frame-boundary correlations for the attacker.
-const MASK_MS = 80;
-
-// ---------------------------------------------------------------------------
-// Anti-reconstruction: dual-domain keyed PRNG engine
-// ---------------------------------------------------------------------------
-
-// --- Geometry subkey ---
-let subKeyGeom     = crypto.getRandomValues(new Uint32Array(4)); // hot-start
-let subKeyGeomPrev = new Uint32Array(subKeyGeom);                // copy for lerp
-let geomKeyTs      = performance.now();                          // treat as just-rotated
-let nextGeomRotMs  = SUBKEY_ROTATE_MS + (Math.random() - 0.5) * JITTER_MS;
-
-// --- Color subkey ---
-let subKeyColor    = crypto.getRandomValues(new Uint32Array(4)); // hot-start
-let colorKeyTs     = performance.now();
-let nextColorRotMs = SUBKEY_ROTATE_MS + (Math.random() - 0.5) * JITTER_MS;
-
-// --- Boundary mask (color channel) ---
-let boundaryMaskTs = -MASK_MS; // start fully decayed (no initial flash)
-
-function nextInterval() {
-    return SUBKEY_ROTATE_MS + (Math.random() - 0.5) * JITTER_MS;
-}
-
-function rotateGeomKeyIfNeeded(now) {
-    if (now - geomKeyTs < nextGeomRotMs) return false;
-    subKeyGeomPrev.set(subKeyGeom);
-    crypto.getRandomValues(subKeyGeom);
-    geomKeyTs     = now;
-    nextGeomRotMs = nextInterval();
-    return true;
-}
-
-function rotateColorKeyIfNeeded(now) {
-    if (now - colorKeyTs < nextColorRotMs) return false;
-    crypto.getRandomValues(subKeyColor);
-    colorKeyTs     = now;
-    nextColorRotMs = nextInterval();
-    return true;
-}
-
-function getGeomBlend(now) {
-    return Math.min((now - geomKeyTs) / GEOM_HYSTERESIS_MS, 1.0);
-}
-
-function getBoundaryMask(now) {
-    return Math.max(0.0, 1.0 - (now - boundaryMaskTs) / MASK_MS);
-}
-
-function seededRand(seed, key) {
-    let s = ((seed ^ key[0] ^ (key[1] << 3)) >>> 0) || 1;
-    s ^= s << 13; s ^= s >>> 17; s ^= s << 5;
-    return (s >>> 0) / 4294967296;
-}
-
 let faceLandmarker = null;
 let faceDetector = null;
 let imageSegmenter = null;
@@ -168,8 +89,8 @@ let preferredDeviceId = null;
 const safetyGate = createSafetyGate();
 
 // WebGL resources
-let programPassA, programPassB, programBlit, programDownsample, programOpaqueBlit, programFullMosaic, programRegionMosaic, programMasked, programScramble;
-let fboCanon, texCanon, fboSmall, texSmall, fboScramble, texScramble;
+let programPassA, programPassB, programBlit, programDownsample, programOpaqueBlit, programFullMosaic, programRegionMosaic, programMasked;
+let fboCanon, texCanon, fboSmall, texSmall;
 let cameraTexture, maskTexture;
 let quadVBO = null;
 let canonicalUVs = null;
@@ -178,26 +99,6 @@ let smoothedFaces = [];
 let lastSafeFaceBox = null;
 let lastSafeFaceTs = 0;
 let smoothedFallbackBox = null;
-
-// Anti-reconstruction: per-vertex displacement state
-let displaceCurr = new Float32Array(468 * 3);
-let displacePrev = new Float32Array(468 * 3);
-
-function generateDisplacementField(key) {
-    const field = new Float32Array(468 * 3);
-    for (let i = 0; i < 468; i++) {
-        const seed = i * 7919;
-        field[i * 3 + 0] = (seededRand(seed,     key) - 0.5) * DISTORT_AMPLITUDE;
-        field[i * 3 + 1] = (seededRand(seed + 1, key) - 0.5) * DISTORT_AMPLITUDE;
-        field[i * 3 + 2] = (seededRand(seed + 2, key) - 0.5) * DISTORT_AMPLITUDE * 0.3;
-    }
-    return field;
-}
-
-function refreshDisplacements() {
-    displacePrev.set(displaceCurr);
-    displaceCurr = generateDisplacementField(subKeyGeom);
-}
 
 function setSafetyStatus(text, color = '#f5c542') {
     if (!safetyStatus) return;
@@ -439,9 +340,8 @@ function initWebGL() {
     programFullMosaic = createProgram(vertexShaderBlit, fragmentShaderFullMosaic);
     programRegionMosaic = createProgram(vertexShaderBlit, fragmentShaderRegionMosaic);
     programMasked = createProgram(vertexShaderBlit, fragmentShaderMasked);
-    programScramble = createProgram(vertexShaderBlit, fragmentShaderScramble);
 
-    if (!programPassA || !programPassB || !programBlit || !programDownsample || !programOpaqueBlit || !programFullMosaic || !programRegionMosaic || !programMasked || !programScramble) {
+    if (!programPassA || !programPassB || !programBlit || !programDownsample || !programOpaqueBlit || !programFullMosaic || !programRegionMosaic || !programMasked) {
         webglInitialized = false;
         clearOpaqueBlack();
         return false;
@@ -449,9 +349,8 @@ function initWebGL() {
 
     ({ fbo: fboCanon, texture: texCanon } = createFramebuffer(CANON_SIZE, CANON_SIZE));
     ({ fbo: fboSmall, texture: texSmall } = createFramebuffer(TILES_U, TILES_V));
-    ({ fbo: fboScramble, texture: texScramble } = createFramebuffer(TILES_U, TILES_V));
 
-    if (!fboCanon || !fboSmall || !fboScramble) {
+    if (!fboCanon || !fboSmall) {
         webglInitialized = false;
         clearOpaqueBlack();
         return false;
@@ -764,13 +663,6 @@ function predictWebcam(sessionId) {
         return;
     }
 
-    // Rotate geometry and color keys independently on their jittered schedules
-    const scrambleOn = scrambleToggle && scrambleToggle.checked;
-    if (scrambleOn) {
-        if (rotateGeomKeyIfNeeded(now))  refreshDisplacements();
-        if (rotateColorKeyIfNeeded(now)) boundaryMaskTs = now;
-    }
-
     // Detect silently frozen/stalled camera feeds
     if (lastVideoTime === video.currentTime) {
         if (lastNewFrameWallMs > 0 && now - lastNewFrameWallMs > STALE_FRAME_MS) {
@@ -981,38 +873,6 @@ function predictWebcam(sessionId) {
     }
 }
 
-function drawScramblePass(srcTexture) {
-    gl.useProgram(programScramble);
-    gl.bindBuffer(gl.ARRAY_BUFFER, quadVBO);
-
-    const aPos = gl.getAttribLocation(programScramble, 'aPos');
-    const aUV  = gl.getAttribLocation(programScramble, 'aUV');
-    gl.enableVertexAttribArray(aPos);
-    gl.enableVertexAttribArray(aUV);
-    gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 16, 0);
-    gl.vertexAttribPointer(aUV,  2, gl.FLOAT, false, 16, 8);
-
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, srcTexture);
-    gl.uniform1i(gl.getUniformLocation(programScramble, 'uTex'), 0);
-    gl.uniform2f(gl.getUniformLocation(programScramble, 'uTileGrid'), TILES_U, TILES_V);
-
-    gl.uniform4f(
-        gl.getUniformLocation(programScramble, 'uScrambleKey'),
-        (subKeyColor[0] >>> 0) / 4294967296,
-        (subKeyColor[1] >>> 0) / 4294967296,
-        (subKeyColor[2] >>> 0) / 4294967296,
-        (subKeyColor[3] >>> 0) / 4294967296
-    );
-
-    gl.uniform1f(
-        gl.getUniformLocation(programScramble, 'uBoundaryMask'),
-        getBoundaryMask(performance.now())
-    );
-
-    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
-}
-
 function drawFullFrameMosaic() {
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     gl.viewport(0, 0, canvas.width, canvas.height);
@@ -1081,8 +941,6 @@ function drawTileDownsample(srcTexture) {
 
 // Render the pixelated face effect (multi-pass opaque pipeline — zero see-through tiles)
 function renderPixelatedFace(landmarks) {
-    const scrambleOn = scrambleToggle && scrambleToggle.checked;
-
     // PASS A: Unwrap camera to canonical UV space (LINEAR for downsample averaging)
     gl.bindTexture(gl.TEXTURE_2D, texCanon);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
@@ -1096,30 +954,15 @@ function renderPixelatedFace(landmarks) {
 
     renderFaceMesh(programPassA, landmarks, TRI, cameraTexture, true);
 
-    // PIXELATION: 3x3 sub-tile downsample canonical UV -> tile grid (eliminates hollow edge tiles)
+    // PIXELATION: 4x4 box downsample canonical UV -> tile grid (eliminates hollow edge tiles)
     gl.bindFramebuffer(gl.FRAMEBUFFER, fboSmall);
     gl.viewport(0, 0, TILES_U, TILES_V);
     gl.clearColor(0.0, 0.0, 0.0, 0.0);
     gl.clear(gl.COLOR_BUFFER_BIT);
     drawTileDownsample(texCanon);
 
-    // Choose upsample source: scrambled tiles (with empty-tile fallback) or plain tiles
-    let upsampleTex = texSmall;
-    if (scrambleOn) {
-        gl.bindTexture(gl.TEXTURE_2D, texSmall);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-
-        gl.bindFramebuffer(gl.FRAMEBUFFER, fboScramble);
-        gl.viewport(0, 0, TILES_U, TILES_V);
-        gl.clearColor(0.0, 0.0, 0.0, 1.0);
-        gl.clear(gl.COLOR_BUFFER_BIT);
-        drawScramblePass(texSmall);
-        upsampleTex = texScramble;
-    }
-
     // PIXELATION: Upsample with NEAREST + solid opaque fallback for every tile
-    gl.bindTexture(gl.TEXTURE_2D, upsampleTex);
+    gl.bindTexture(gl.TEXTURE_2D, texSmall);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
 
@@ -1127,7 +970,7 @@ function renderPixelatedFace(landmarks) {
     gl.viewport(0, 0, CANON_SIZE, CANON_SIZE);
     gl.clearColor(0.08, 0.08, 0.08, 1.0);
     gl.clear(gl.COLOR_BUFFER_BIT);
-    drawFullscreenQuad(programOpaqueBlit, upsampleTex, CANON_SIZE, CANON_SIZE);
+    drawFullscreenQuad(programOpaqueBlit, texSmall, CANON_SIZE, CANON_SIZE);
 
     // PASS B: Rewrap canonical UV to screen space — LINEAR on 512x512 upsampled canvas for
     // smooth edges without NEAREST snapping jumps, strictly opaque (no alpha blending!).
@@ -1174,14 +1017,11 @@ function renderFaceMesh(program, landmarks, triIndexBuffer, texture, isPassA) {
 
     const VERTS = new Float32Array(triIndexBuffer.length * 5);
 
-    const scrambleOn = scrambleToggle && scrambleToggle.checked;
-    const blend = scrambleOn ? getGeomBlend(performance.now()) : 0;
-
     for (let t = 0; t < triIndexBuffer.length; t++) {
         const i = triIndexBuffer[t];
         const lm = landmarks[i];
 
-        let sx = centerX + (lm.x * W - centerX) * FACE_SCALE_X;
+        const sx = centerX + (lm.x * W - centerX) * FACE_SCALE_X;
         let sy = lm.y * H;
 
         if (sy > centerY) {
@@ -1190,21 +1030,8 @@ function renderFaceMesh(program, landmarks, triIndexBuffer, texture, isPassA) {
             sy = centerY + (sy - centerY) * FACE_SCALE_Y_UP;
         }
 
-        if (scrambleOn) {
-            const di = i * 3;
-            const dx = displacePrev[di + 0] * (1 - blend) + displaceCurr[di + 0] * blend;
-            const dy = displacePrev[di + 1] * (1 - blend) + displaceCurr[di + 1] * blend;
-            sx += dx * W;
-            sy += dy * H;
-        }
-
         const znorm = (lm.z - zmax) / ((zmin - zmax) + zEps);
-        let szNDC = -1.0 + 2.0 * (1.0 - znorm);
-        if (scrambleOn) {
-            const di = i * 3;
-            const dz = displacePrev[di + 2] * (1 - blend) + displaceCurr[di + 2] * blend;
-            szNDC += dz;
-        }
+        const szNDC = -1.0 + 2.0 * (1.0 - znorm);
 
         const u = canonicalUVs[i * 2 + 0];
         const v = canonicalUVs[i * 2 + 1];
@@ -1304,9 +1131,6 @@ async function init() {
     if (params.get('showBg') === '1') {
         if (showBgToggle) showBgToggle.checked = true;
         if (faceOnlyToggle) faceOnlyToggle.checked = false;
-    }
-    if (params.get('scramble') === '1' && scrambleToggle) {
-        scrambleToggle.checked = true;
     }
     if (params.get('autoHideUi') === '1') {
         document.body.classList.add('auto-hide-ui');

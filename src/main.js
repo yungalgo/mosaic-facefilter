@@ -204,7 +204,6 @@ function createWindow() {
     });
     const params = new URLSearchParams();
     if (process.argv.includes('--show-bg')) params.set('showBg', '1');
-    if (process.argv.includes('--scramble')) params.set('scramble', '1');
     if (process.argv.includes('--auto-hide-ui')) params.set('autoHideUi', '1');
     const camIdx = process.argv.indexOf('--camera');
     if (camIdx !== -1 && process.argv[camIdx + 1]) {

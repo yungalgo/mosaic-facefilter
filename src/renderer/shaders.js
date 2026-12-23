@@ -32,8 +32,8 @@ void main() {
 // TILE DOWNSAMPLE (fboCanon -> fboSmall):
 // Full-tile 4x4 evenly spaced box filter so tile colors stay rock-solid at rest (no 1px shimmer)
 // and edge tiles overlapping the canonical UV oval pick up full-brightness interior face color
-// (alpha = 1.0). Completely empty outside-oval tiles emit alpha = 0.0 ONLY so the scramble pass
-// can avoid sampling them; upsample and Pass B both force alpha = 1.0 with a solid fallback.
+// (alpha = 1.0). Completely empty outside-oval tiles emit alpha = 0.0; upsample and Pass B both
+// force alpha = 1.0 with a solid fallback.
 export const fragmentShaderTileDownsample = `
 precision mediump float;
 uniform sampler2D uTex;
@@ -62,7 +62,7 @@ void main() {
 }
 `;
 
-// OPAQUE TILE UPSAMPLE (fboSmall/fboScramble -> fboCanon):
+// OPAQUE TILE UPSAMPLE (fboSmall -> fboCanon):
 // Fills any remaining empty tile with solid opaque color so the upsampled canonical mosaic
 // texture has alpha = 1.0 at every single texel.
 export const fragmentShaderOpaqueBlit = `
@@ -140,51 +140,6 @@ void main() {
     vec4 color = texture2D(uTex, uv);
     vec4 mask = texture2D(uMask, uv);
     gl_FragColor = vec4(color.rgb, color.a * mask.a);
-}
-`;
-
-// Anti-reconstruction: tile scramble + color remap shader.
-// If the scrambled neighbor lands on an empty outside-oval tile (alpha < 0.5),
-// falls back to the unshifted tile, then face center, then solid dark fill — ALWAYS opaque.
-export const fragmentShaderScramble = `
-precision mediump float;
-uniform sampler2D uTex;
-uniform vec2  uTileGrid;
-uniform vec4  uScrambleKey;
-uniform float uBoundaryMask;
-varying vec2 vUV;
-
-float hash(vec2 p, float seed) {
-    return fract(sin(dot(p + seed, vec2(127.1, 311.7))) * 43758.5453);
-}
-
-void main() {
-    vec2 tileCoord = floor(vUV * uTileGrid);
-
-    float h = hash(tileCoord, uScrambleKey.x);
-    vec2 offset = vec2(
-        floor(h * 3.0) - 1.0,
-        floor(fract(h * 7.0) * 3.0) - 1.0
-    );
-    vec2 srcTile = clamp(tileCoord + offset, vec2(0.0), uTileGrid - 1.0);
-    vec2 srcUV   = (srcTile + 0.5) / uTileGrid;
-
-    vec4 color = texture2D(uTex, srcUV);
-    if (color.a < 0.5) {
-        color = texture2D(uTex, (tileCoord + 0.5) / uTileGrid);
-    }
-    if (color.a < 0.5) {
-        color = texture2D(uTex, vec2(0.5, 0.5));
-    }
-    vec3 rgb = color.a >= 0.5 ? color.rgb : vec3(0.08, 0.08, 0.08);
-
-    float hShift = hash(tileCoord, uScrambleKey.y) * 0.3 - 0.15;
-    float bShift = hash(tileCoord, uScrambleKey.z) * 0.2 - 0.1;
-    rgb.r = clamp(rgb.r + hShift + bShift, 0.0, 1.0);
-    rgb.g = clamp(rgb.g - abs(hShift) * 0.5, 0.0, 1.0);
-    rgb.b = clamp(rgb.b - hShift + bShift, 0.0, 1.0);
-
-    gl_FragColor = vec4(mix(rgb, vec3(0.0), uBoundaryMask), 1.0);
 }
 `;
 
