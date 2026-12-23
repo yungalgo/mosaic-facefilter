@@ -177,32 +177,32 @@ export function evaluateBackgroundFrame({
     allowProfileLandmarks = false,
 }) {
     if (!Array.isArray(rawLandmarks) || rawLandmarks.length === 0) {
-        return { safe: false, reason: 'no_face_landmarks', validFaces: [], validBoxes: [] };
+        return { safe: false, reason: 'no_face_landmarks', validFaces: [], validBoxes: [], extraDetBoxes: [] };
     }
 
     const validFaces = [];
     for (const lm of rawLandmarks) {
         const validated = validateLandmarkFace(lm);
         if (!validated) {
-            return { safe: false, reason: 'invalid_landmarks', validFaces: [], validBoxes: [] };
+            return { safe: false, reason: 'invalid_landmarks', validFaces: [], validBoxes: [], extraDetBoxes: [] };
         }
         validFaces.push(validated);
     }
+
+    let extraDetBoxes = [];
 
     if (requireDetector) {
         const hasDetections = Array.isArray(rawDetections) && rawDetections.length > 0;
         if (!hasDetections) {
             if (!allowProfileLandmarks) {
-                return { safe: false, reason: 'no_face_detection', validFaces: [], validBoxes: [] };
+                return { safe: false, reason: 'no_face_detection', validFaces: [], validBoxes: [], extraDetBoxes: [] };
             }
-            // Frontal short-range detector drops out at ~35-45 deg side turns while the 3D
-            // FaceLandmarker mesh still tracks cleanly up to ~70 deg profile. Keep tracking
-            // cleanly when FaceLandmarker returns a valid face mesh.
             return {
                 safe: true,
                 reason: 'ok_profile',
                 validFaces: validFaces.map((f) => f.landmarks),
                 validBoxes: validFaces.map((f) => f.box),
+                extraDetBoxes: [],
             };
         }
 
@@ -210,13 +210,9 @@ export function evaluateBackgroundFrame({
         for (const det of rawDetections) {
             const box = normalizeDetectionBox(det, frameWidth, frameHeight);
             if (!box) {
-                return { safe: false, reason: 'invalid_detection', validFaces: [], validBoxes: [] };
+                return { safe: false, reason: 'invalid_detection', validFaces: [], validBoxes: [], extraDetBoxes: [] };
             }
             detBoxes.push(box);
-        }
-
-        if (detBoxes.length > validFaces.length) {
-            return { safe: false, reason: 'unmasked_face', validFaces: [], validBoxes: [] };
         }
 
         // Greedy 1-to-1 matching sorted by highest overlap so a single mesh
@@ -241,7 +237,20 @@ export function evaluateBackgroundFrame({
         }
 
         if (matchedDet.size !== detBoxes.length) {
-            return { safe: false, reason: 'unmasked_face', validFaces: [], validBoxes: [] };
+            extraDetBoxes = detBoxes.filter((_, idx) => !matchedDet.has(idx));
+            if (!allowProfileLandmarks) {
+                return { safe: false, reason: 'unmasked_face', validFaces: [], validBoxes: [], extraDetBoxes };
+            }
+            // In graceful live mode: return the uncovered detection boxes so the renderer
+            // masks each extra detected face/poster directly with an opaque mosaic patch
+            // instead of wiping the whole camera frame.
+            return {
+                safe: true,
+                reason: 'ok_with_extra_mosaic',
+                validFaces: validFaces.map((f) => f.landmarks),
+                validBoxes: validFaces.map((f) => f.box),
+                extraDetBoxes,
+            };
         }
     }
 
@@ -250,6 +259,7 @@ export function evaluateBackgroundFrame({
         reason: 'ok',
         validFaces: validFaces.map((f) => f.landmarks),
         validBoxes: validFaces.map((f) => f.box),
+        extraDetBoxes,
     };
 }
 
@@ -469,6 +479,7 @@ export function createSafetyGate({ lockFrames = DEFAULT_LOCK_FRAMES } = {}) {
                 required,
                 faces: frameCheck.validFaces,
                 boxes: frameCheck.validBoxes || [],
+                extraDetBoxes: frameCheck.extraDetBoxes || [],
             };
         },
     };

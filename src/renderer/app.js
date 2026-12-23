@@ -378,7 +378,7 @@ async function initVisionModels() {
                 delegate: "GPU"
             },
             runningMode: "VIDEO",
-            minDetectionConfidence: 0.35
+            minDetectionConfidence: 0.65
         });
     } catch {
         faceDetector = await FaceDetector.createFromOptions(filesetResolver, {
@@ -387,7 +387,7 @@ async function initVisionModels() {
                 delegate: "CPU"
             },
             runningMode: "VIDEO",
-            minDetectionConfidence: 0.35
+            minDetectionConfidence: 0.65
         });
     }
 
@@ -931,6 +931,20 @@ function predictWebcam(sessionId) {
             const stableFaces = smoothFaces(verdict.faces);
             for (const landmarks of stableFaces) {
                 renderPixelatedFace(landmarks);
+            }
+            // Cover any extra detected face (e.g. second person in background) with an
+            // expanded opaque mosaic patch without wiping the entire camera frame.
+            if (verdict.extraDetBoxes && verdict.extraDetBoxes.length > 0) {
+                for (const d of verdict.extraDetBoxes) {
+                    const px = d.width * 0.2;
+                    const py = d.height * 0.2;
+                    drawRegionMosaic({
+                        minX: Math.max(0, d.minX - px),
+                        minY: Math.max(0, d.minY - py),
+                        maxX: Math.min(1, d.maxX + px),
+                        maxY: Math.min(1, d.maxY + py),
+                    });
+                }
             }
 
             const count = verdict.faces.length;
