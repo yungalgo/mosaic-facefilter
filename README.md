@@ -1,38 +1,49 @@
 # mosaic-facefilter
 
-real-time stylized face pixelation for streaming and recording. keeps your identity anonymous while tracking facial motion.
+Real-time stylized 3D face pixelation for streaming and recording. Keeps your identity anonymous while tracking facial motion, with fail-closed privacy protection.
 
 ![demo](assets/demo.png)
 
-## why i made this
+## Two ways to run
 
-saw someone using this filter on instagram and couldn't find it anywhere, so i just built it myself. now you can use it too.
+| Option | Platform | How it works in OBS |
+|---|---|---|
+| **Native OBS Plugin (`Mosaic Camera`)** | Windows OBS Studio 30+ | Direct OBS Input Source (`+` -> `Mosaic Camera`). Raw webcam never exists as a source in OBS. Zero Electron window or Window Capture needed. |
+| **Desktop App (Electron)** | macOS & Windows | Standalone preview window with local bundled MediaPipe models (zero CDN fetches). |
 
-## what it does
+## Native OBS Studio Plugin (Windows)
 
-- blocks stay stuck to your face even when you turn sideways
-- instant privacy protection (covers your face from frame 1)
-- runs at 60fps with GPU acceleration
-- works with OBS for streaming
-- face-only mode hides everything except the mosaic for maximum anonymity
-- scramble mode warps face geometry and shuffles tile colors/positions to prevent frame-averaging reconstruction
+The native `Mosaic Camera` source reads your webcam directly via Windows Media Foundation, runs MediaPipe face detection, 468-point face mesh tracking, and side-turn head segmentation locally via bundled ONNX Runtime CPU (`~2.3 ms/frame`), and renders the opaque 2-pass GPU mosaic straight inside OBS Studio.
 
-## requirements
+### Safety design (fail-closed)
+- **Zero raw frames on startup or reconnect:** Output stays opaque black until camera frames arrive, models load, and 3 consecutive frames confirm every detected face is covered.
+- **Strictly opaque tiles:** Both the 2-pass canonical face mosaic and fallback patches enforce `alpha = 1.0` with blending disabled, so underlying raw video can never bleed through.
+- **Smooth side-turn handling:** When you turn 70 to 90 degrees to the side and 468-point tracking drops, `selfie_segmenter` places a rounded opaque mosaic strictly over your head silhouette so the room background stays crisp. Any extra detected background face is locally covered, and empty rooms or multiple unmasked heads fail safe to a chunky full-frame mosaic.
+- **Isolated ONNX Runtime:** Loads its own private `data\bin\onnxruntime.dll` at runtime so it never conflicts with other OBS plugins.
 
-- **node.js** v16 or higher ([download](https://nodejs.org))
-- **npm** v7 or higher (comes with node)
+### Install (Windows)
 
-check your versions:
-```bash
-node -v
-npm -v
+1. Download `mosaic-camera-obs-win64.zip` from GitHub Actions / Releases and extract it.
+2. Run `.\install-windows.ps1` (installs to `C:\ProgramData\obs-studio\plugins\mosaic-camera\`, no edits to `Program Files`).
+3. Restart OBS Studio, click **+** under **Sources**, and choose **Mosaic Camera**.
+
+### Build from source (Windows)
+
+Requires Visual Studio Build Tools (C++ x64) and CMake:
+
+```powershell
+.\obs\build-obs-dll.ps1
 ```
 
-## quick start
+To build without installing locally (or without OBS installed in `C:\Program Files\obs-studio`):
 
-**just want to use it?**
+```powershell
+.\obs\build-obs-dll.ps1 -NoInstall -DownloadObsDll
+```
 
-### mac
+## Desktop App (macOS & Windows)
+
+Requires Node.js v18+ (or Bun for running tests).
 
 ```bash
 git clone https://github.com/yungalgo/mosaic-facefilter.git
@@ -41,89 +52,35 @@ npm install
 npm start
 ```
 
-### windows
+Optional startup flags:
+```bash
+npm start -- --show-bg --camera "C920" --auto-hide-ui
+```
+
+## Architecture & Models
+
+- **Models (`assets/models/` and `obs/data/models/`):** Bundled stock Google MediaPipe models (`face_detector`, `face_landmarks_detector` 468-pt mesh, and `selfie_segmenter`), exported to verified ONNX via `obs/scripts/export_models.py` for the native OBS plugin.
+- **GPU mosaic pipeline (`src/renderer/shaders.js` and `obs/data/mosaic.effect`):** Unwraps camera pixels to 512x512 canonical UV space, runs a 4x4 full-tile box downsample to a configurable grid (default `12x14`), point-upsamples with opaque solid fallback, and rewraps onto the depth-tested 3D face mesh (`FACE_SCALE_Y_DOWN = 1.1`).
+- **Velocity-adaptive smoothing:** Freezes micro-jitter when sitting still while tracking fast head turns with near-zero lag.
+
+## Testing
 
 ```bash
-git clone https://github.com/yungalgo/mosaic-facefilter.git
-cd mosaic-facefilter
+# JS safety gate & shader tests
+bun test
 
-# install (downloads Electron binary via postinstall)
-npm install --no-optional --foreground-scripts
-
-# run
-npm start
+# C++ core + live ONNX inference tests (macOS/Linux)
+cmake -S obs -B obs/build -DCMAKE_BUILD_TYPE=Release -DBUILD_OBS_PLUGIN=OFF -DBUILD_TESTS=ON
+cmake --build obs/build
+./obs/build/mosaic_core_tests --data-dir obs/data --ort-lib /path/to/libonnxruntime.{dylib,so}
 ```
 
-the app opens, asks for camera permissions, and you're done.
+## License
 
----
+- Desktop Electron app & CLI (`src/`, `bin/`): MIT License
+- Native OBS Studio plugin (`obs/`): GPL-2.0-or-later (matching `libobs`; see [obs/LICENSE](obs/LICENSE))
+- Bundled MediaPipe models: Apache-2.0; ONNX Runtime: MIT
 
-**want a standalone app you can double-click?**
+## Credits
 
-build it once:
-
-```bash
-# mac - creates a .dmg installer
-npm run build:mac
-
-# windows - creates a .exe installer
-npm run build:win
-```
-
-then just distribute/install the built app. no terminal needed after that.
-
-## stack
-
-- **electron** - desktop app framework, gives us a browser window with camera access
-- **mediapipe tasks-vision** - google's face tracking library, finds 468 facial landmark points
-- **webgl** - GPU shaders for the pixelation effect, renders at 60fps
-- **custom UV pipeline** - unwraps your face to a flat texture, pixelates it, then wraps it back with depth testing
-
-## tweak the settings
-
-edit `src/renderer/app.js`:
-
-```javascript
-const TILES_U = 12;   // fewer = bigger blocks
-const TILES_V = 14;
-const FACE_SCALE_Y_DOWN = 1.1;  // how much to extend down (chin coverage)
-```
-
-## how it works
-
-uses mediapipe to track 468 face points, then renders chunky pixels that follow your face in 3D. depth testing makes sure the front of your face covers the back when you turn.
-
-two-tier detection: fast bbox pixelation kicks in immediately, then switches to high-quality mesh-based rendering once tracking locks.
-
-## updates
-
-**february 25, 2026**
-- added **scramble mode** toggle for anti-reconstruction privacy hardening. when enabled, face geometry is randomly warped, mosaic tiles are shuffled and color-shifted, and brief black flashes break frame-boundary correlations. makes it significantly harder to reverse the mosaic effect by averaging frames. off by default. (contributed by [@aliutiev](https://github.com/aliutiev))
-
-**november 9, 2025**
-- added **face-only mode** toggle for maximum anonymity. when enabled, shows only the pixelated face on a chroma green background. if no face is detected, screen goes completely blank. perfect for zero-leak privacy streaming.
-
-**october 21, 2025**
-- added **camera selector** dropdown. switch between multiple cameras on the fly without restarting the app.
-
-## credits
-
-thx to [@lschmelzeisen](https://github.com/lschmelzeisen) for [understanding-mediapipe-facemesh-output](https://github.com/lschmelzeisen/understanding-mediapipe-facemesh-output) — v helpful
-
-## troubleshooting
-
-**windows: Electron failed to install correctly**  
-Delete the broken electron package and reinstall with scripts enabled:
-```powershell
-rmdir /s /q node_modules\electron
-npm cache clean --force
-npm install electron@28 --save-dev --foreground-scripts
-npm install --no-optional --foreground-scripts
-```
-
-**camera not working?** check system privacy settings  
-**laggy?** lower the TILES values
-
----
-
-**[@yungalgorithm](https://github.com/yungalgo)** · MIT license · star if useful ⭐
+Thanks to [@lschmelzeisen](https://github.com/lschmelzeisen) for [understanding-mediapipe-facemesh-output](https://github.com/lschmelzeisen/understanding-mediapipe-facemesh-output).

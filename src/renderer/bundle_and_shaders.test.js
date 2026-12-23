@@ -79,4 +79,33 @@ describe("opaque edge tile shader invariants", () => {
             expect(beforePassB).not.toContain("gl.enable(gl.BLEND)");
         }
     });
+
+    test("native OBS plugin models match SHA256SUMS and enforce opaque Pass B", () => {
+        const obsModelsDir = path.join(ROOT, "obs", "data", "models");
+        const sums = fs
+            .readFileSync(path.join(obsModelsDir, "SHA256SUMS"), "utf8")
+            .trim()
+            .split("\n")
+            .filter(Boolean);
+        expect(sums.length).toBe(3);
+        for (const line of sums) {
+            const [expectedHash, filename] = line.trim().split(/\s+/);
+            const full = path.join(obsModelsDir, filename);
+            expect(fs.existsSync(full)).toBe(true);
+            const got = crypto.createHash("sha256").update(fs.readFileSync(full)).digest("hex");
+            expect(got).toBe(expectedHash);
+        }
+
+        const fx = fs.readFileSync(path.join(ROOT, "obs", "data", "mosaic.effect"), "utf8");
+        expect(fx).toContain("return float4(rgb, 1.0);");
+        expect(fx).toContain("return float4(saturate(sumRgb / 16.0), 1.0);");
+
+        const plugin = fs.readFileSync(path.join(ROOT, "obs", "src", "plugin.cpp"), "utf8");
+        const passBIdx = plugin.indexOf('gs_effect_loop(effect_, "PassB")');
+        expect(passBIdx).toBeGreaterThan(-1);
+        const beforePassB = plugin.slice(Math.max(0, passBIdx - 500), passBIdx);
+        expect(beforePassB).toContain("gs_enable_blending(false)");
+        expect(beforePassB).not.toContain("gs_enable_blending(true)");
+        expect(plugin.toLowerCase()).not.toContain("scramble");
+    });
 });

@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  js-and-cpp-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - name: Install JS dependencies (no Electron binary)
+        run: bun install --ignore-scripts
+      - name: Run JS safety and shader tests
+        run: bun test
+      - name: Download ONNX Runtime Linux x64
+        run: |
+          curl -fsSL "https://github.com/microsoft/onnxruntime/releases/download/v1.32.0/onnxruntime-linux-x64-1.32.0.tgz" -o /tmp/ort.tgz
+          tar -xzf /tmp/ort.tgz -C /tmp
+      - name: Build and run C++ core and live ONNX tests
+        run: |
+          cmake -S obs -B obs/build -DCMAKE_BUILD_TYPE=Release -DBUILD_OBS_PLUGIN=OFF -DBUILD_TESTS=ON
+          cmake --build obs/build --parallel
+          ./obs/build/mosaic_core_tests --data-dir obs/data --ort-lib /tmp/onnxruntime-linux-x64-1.32.0/lib/libonnxruntime.so
+
+  obs-plugin-win64:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build mosaic-camera.dll and run Windows ONNX tests
+        shell: pwsh
+        run: .\obs\build-obs-dll.ps1 -NoInstall -DownloadObsDll
+      - name: Package mosaic-camera-obs-win64.zip
+        shell: pwsh
+        run: |
+          $stage = "obs\build\stage\mosaic-camera"
+          if (-not (Test-Path "$stage\bin\64bit\mosaic-camera.dll")) { throw "Missing mosaic-camera.dll" }
+          New-Item -ItemType Directory -Force -Path dist\pkg | Out-Null
+          Copy-Item -Recurse -Force $stage dist\pkg\mosaic-camera
+          Copy-Item -Force obs\install-windows.ps1 dist\pkg\install-windows.ps1
+          Compress-Archive -Path dist\pkg\* -DestinationPath dist\mosaic-camera-obs-win64.zip -Force
+          $hash = (Get-FileHash dist\mosaic-camera-obs-win64.zip -Algorithm SHA256).Hash.ToLower()
+          [IO.File]::WriteAllText("$PWD\dist\mosaic-camera-obs-win64.zip.sha256", "$hash  mosaic-camera-obs-win64.zip`n")
+          Get-Content dist\mosaic-camera-obs-win64.zip.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mosaic-camera-obs-win64
+          path: |
+            dist/mosaic-camera-obs-win64.zip
+            dist/mosaic-camera-obs-win64.zip.sha256

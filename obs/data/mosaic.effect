@@ -1,0 +1,208 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Cross-platform OBS Studio effect shader for Mosaic Camera.
+// Every face-mesh and fallback output pixel is strictly opaque (alpha = 1.0) so raw
+// underlying webcam pixels can never bleed through.
+
+uniform float4x4 ViewProj;
+uniform texture2d image;
+uniform float2 uGrid;
+uniform float4 uBox;
+
+sampler_state linearSampler {
+	Filter   = Linear;
+	AddressU = Clamp;
+	AddressV = Clamp;
+};
+
+sampler_state pointSampler {
+	Filter   = Point;
+	AddressU = Clamp;
+	AddressV = Clamp;
+};
+
+struct VertInOut {
+	float4 pos : POSITION;
+	float2 uv  : TEXCOORD0;
+};
+
+VertInOut VSDefault(VertInOut v_in)
+{
+	VertInOut v_out;
+	v_out.pos = mul(float4(v_in.pos.xyz, 1.0), ViewProj);
+	v_out.uv  = v_in.uv;
+	return v_out;
+}
+
+// Plain opaque camera blit (used only AFTER SafetyGate confirms frame is protected).
+float4 PSBlit(VertInOut v_in) : TARGET
+{
+	float3 rgb = image.Sample(linearSampler, v_in.uv).rgb;
+	return float4(rgb, 1.0);
+}
+
+// PASS A: Unwrap camera pixels into canonical 512x512 UV space (always alpha = 1.0 inside mesh).
+float4 PSPassA(VertInOut v_in) : TARGET
+{
+	float3 rgb = image.Sample(linearSampler, v_in.uv).rgb;
+	return float4(rgb, 1.0);
+}
+
+// TILE DOWNSAMPLE (fboCanon 512x512 -> fboSmall tilesU x tilesV):
+// Full-tile 4x4 evenly spaced box filter so tile colors stay rock-solid at rest (zero 1px shimmer)
+// and edge tiles overlapping the canonical oval pick up full-brightness interior color (alpha = 1.0).
+float4 PSTileDownsample(VertInOut v_in) : TARGET
+{
+	float2 tileSize = 1.0 / max(uGrid, float2(1.0, 1.0));
+	float2 tileOrigin = floor(v_in.uv * uGrid) * tileSize;
+	float3 sumRgb = float3(0.0, 0.0, 0.0);
+	float sumA = 0.0;
+
+	for (int dy = 0; dy < 4; dy++) {
+		for (int dx = 0; dx < 4; dx++) {
+			float2 offset = float2((float(dx) + 0.5) * 0.25, (float(dy) + 0.5) * 0.25);
+			float2 p = clamp(tileOrigin + offset * tileSize, float2(0.0, 0.0), float2(1.0, 1.0));
+			float4 s = image.Sample(linearSampler, p);
+			sumRgb += s.rgb * s.a;
+			sumA += s.a;
+		}
+	}
+
+	if (sumA > 0.05) {
+		return float4(saturate(sumRgb / sumA), 1.0);
+	}
+	return float4(0.08, 0.08, 0.08, 0.0);
+}
+
+// OPAQUE TILE UPSAMPLE (fboSmall -> fboCanon 512x512):
+// Point-samples the tile grid into crisp chunky blocks and fills any outside-oval tile with
+// solid opaque color so every texel of the canonical mosaic has alpha = 1.0.
+float4 PSOpaqueBlit(VertInOut v_in) : TARGET
+{
+	float4 c = image.Sample(pointSampler, v_in.uv);
+	float3 rgb = (c.a > 0.5) ? c.rgb : float3(0.08, 0.08, 0.08);
+	return float4(rgb, 1.0);
+}
+
+// PASS B: Rewrap canonical mosaic UV back onto the 468-pt 3D face mesh.
+// Samples the 512x512 upsampled canonical canvas with linear filtering for smooth non-crawling
+// edges while unconditionally outputting alpha = 1.0 (drawn with gs_enable_blending(false)).
+float4 PSPassB(VertInOut v_in) : TARGET
+{
+	float4 c = image.Sample(linearSampler, v_in.uv);
+	float3 rgb = (c.a > 0.5) ? c.rgb : float3(0.08, 0.08, 0.08);
+	return float4(rgb, 1.0);
+}
+
+// FULL-FRAME MOSAIC FALLBACK (16x12 chunky opaque blocks):
+// Used on startup lock, empty room, or multi-person unmasked fallback — zero raw pixels exposed.
+float4 PSFullMosaic(VertInOut v_in) : TARGET
+{
+	float2 cellSize = 1.0 / max(uGrid, float2(1.0, 1.0));
+	float2 cellOrigin = floor(v_in.uv * uGrid) * cellSize;
+	float3 sumRgb = float3(0.0, 0.0, 0.0);
+
+	for (int dy = 0; dy < 4; dy++) {
+		for (int dx = 0; dx < 4; dx++) {
+			float2 offset = float2((float(dx) + 0.5) * 0.25, (float(dy) + 0.5) * 0.25);
+			float2 p = clamp(cellOrigin + offset * cellSize, float2(0.0, 0.0), float2(1.0, 1.0));
+			sumRgb += image.Sample(linearSampler, p).rgb;
+		}
+	}
+	return float4(saturate(sumRgb / 16.0), 1.0);
+}
+
+// LOCALIZED HEAD/EXTRA-FACE OPAQUE MOSAIC:
+// Draws a chunky opaque mosaic strictly inside rounded box uBox = (minX, minY, maxX, maxY)
+// in top-left normalized [0..1] screen coords, leaving surrounding room pixels crisp.
+float4 PSRegionMosaic(VertInOut v_in) : TARGET
+{
+	float2 screenP = v_in.uv;
+	float2 bMin = uBox.xy;
+	float2 bMax = uBox.zw;
+	float2 bSize = max(bMax - bMin, float2(0.001, 0.001));
+	float2 bCenter = (bMin + bMax) * 0.5;
+	float2 halfSize = bSize * 0.5;
+
+	float radius = min(halfSize.x, halfSize.y) * 0.36;
+	float2 q = abs(screenP - bCenter) - (halfSize - float2(radius, radius));
+	float sdf = length(max(q, float2(0.0, 0.0))) - radius;
+	if (sdf > 0.0) {
+		discard;
+	}
+
+	float2 cellSize = 1.0 / max(uGrid, float2(1.0, 1.0));
+	float2 cellOrigin = floor(v_in.uv * uGrid) * cellSize;
+	float3 sumRgb = float3(0.0, 0.0, 0.0);
+
+	for (int dy = 0; dy < 4; dy++) {
+		for (int dx = 0; dx < 4; dx++) {
+			float2 offset = float2((float(dx) + 0.5) * 0.25, (float(dy) + 0.5) * 0.25);
+			float2 p = clamp(cellOrigin + offset * cellSize, float2(0.0, 0.0), float2(1.0, 1.0));
+			sumRgb += image.Sample(linearSampler, p).rgb;
+		}
+	}
+	return float4(saturate(sumRgb / 16.0), 1.0);
+}
+
+technique Blit
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader  = PSBlit(v_in);
+	}
+}
+
+technique PassA
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader  = PSPassA(v_in);
+	}
+}
+
+technique TileDownsample
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader  = PSTileDownsample(v_in);
+	}
+}
+
+technique OpaqueBlit
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader  = PSOpaqueBlit(v_in);
+	}
+}
+
+technique PassB
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader  = PSPassB(v_in);
+	}
+}
+
+technique FullMosaic
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader  = PSFullMosaic(v_in);
+	}
+}
+
+technique RegionMosaic
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader  = PSRegionMosaic(v_in);
+	}
+}
